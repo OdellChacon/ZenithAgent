@@ -190,6 +190,33 @@ describe.skipIf(!hasDb)('envíos por canal, archivos del asesor y token de Meta'
     expect(g.calls.filter((c) => c.url.endsWith('/media'))).toHaveLength(2);
   });
 
+  it('si Meta ya no reconoce el id guardado, sube el archivo de nuevo y lo manda en el mismo intento', async () => {
+    const catalogId = (
+      await owner.query<{ id: string }>(
+        `INSERT INTO catalogs (tenant_id, title, media_type, mime_type, filename, bytes, sha256, data)
+         VALUES ($1, 'Grifería', 'document', 'application/pdf', 'griferia.pdf', 9, 'sha-g', $2) RETURNING id`,
+        [t.tenantId, Buffer.from('%PDF-1.4 ')],
+      )
+    ).rows[0]!.id;
+    await owner.query(
+      `INSERT INTO catalog_media (tenant_id, channel_account_id, catalog_id, sha256, external_media_id) VALUES ($1, $2, $3, 'sha-g', 'MEDIA-VIEJO')`,
+      [t.tenantId, t.channelAccountId, catalogId],
+    );
+    const g = graph((url, body) => {
+      if (url.endsWith('/media')) return { body: { id: 'MEDIA-NUEVO' } };
+      if ((body as { document?: { id?: string } }).document?.id === 'MEDIA-VIEJO') return { status: 400, body: { error: { code: 131053, message: 'Media upload error' } } };
+      return { body: { messages: [{ id: 'wamid.G1' }] } };
+    });
+    const p = await pending(t.channelAccountId, 'whatsapp', '584141110013', { kind: 'catalog', catalogId, author: 'agent' });
+
+    expect(await processOutboundMessage(deps(g.fetchFn), { tenantId: t.tenantId, outboundMessageId: p.out })).toEqual({ result: 'sent', externalMessageId: 'wamid.G1' });
+    expect(g.calls.map((c) => (c.url.endsWith('/media') ? 'subida' : (c.body as { document: { id: string } }).document.id))).toEqual(['MEDIA-VIEJO', 'subida', 'MEDIA-NUEVO']);
+    const row = (await owner.query('SELECT attempts FROM outbound_messages WHERE id = $1', [p.out])).rows[0];
+    expect(row.attempts).toBe(1);
+    const cache = (await owner.query('SELECT external_media_id FROM catalog_media WHERE catalog_id = $1', [catalogId])).rows;
+    expect(cache).toEqual([{ external_media_id: 'MEDIA-NUEVO' }]);
+  });
+
   it('Messenger: el catálogo va como archivo por la página', async () => {
     const catalogId = (
       await owner.query<{ id: string }>(

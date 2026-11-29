@@ -378,54 +378,53 @@ export async function processOutboundMessage(
     return { result: 'failed', reason: 'auth_failed', channelAccountId: claimed.channel_account_id };
   };
 
+  /** No se pudo conseguir el id del archivo en el canal: aviso de token, reintento o fallo. */
+  const mediaFailed = async (media: { retryable: boolean; authError?: true; message: string }): Promise<OutboundOutcome> => {
+    if (media.authError) return authFailed(media.message);
+    if (media.retryable && claimed.attempts < maxAttempts) {
+      await finish('queued', { error: media.message });
+      throw new RetryableSendError(media.message);
+    }
+    await finish('failed', { error: media.message });
+    return { result: 'failed', reason: 'media_upload_failed' };
+  };
+
   let res: SendResult;
   try {
     if (payload.kind === 'image') {
-      const media = await resolveProductImage(deps, job.tenantId, claimed.channel_account_id, payload.productImageId, sender);
-      if (!media.ok) {
-        if (media.authError) return await authFailed(media.message);
-        if (media.retryable && claimed.attempts < maxAttempts) {
-          await finish('queued', { error: media.message });
-          throw new RetryableSendError(media.message);
-        }
-        await finish('failed', { error: media.message });
-        return { result: 'failed', reason: 'media_upload_failed' };
-      }
-      res = await sender.media(payload.to, { mediaType: 'image', id: media.mediaId, ...(payload.caption ? { caption: payload.caption } : {}) });
-      // Si Meta ya no reconoce un id guardado, se descarta y se reintenta subiendo la foto de nuevo.
+      const resolve = () => resolveProductImage(deps, job.tenantId, claimed.channel_account_id, payload.productImageId, sender);
+      const send = (id: string) => sender.media(payload.to, { mediaType: 'image', id, ...(payload.caption ? { caption: payload.caption } : {}) });
+      let media = await resolve();
+      if (!media.ok) return await mediaFailed(media);
+      res = await send(media.mediaId);
+      // Meta ya no reconoce el id guardado (venció o se borró): se olvida, la foto se sube de
+      // nuevo y se reenvía en este mismo intento, sin gastar un reintento por cada foto.
       if (!res.ok && !res.authError && media.cached && !somethingDelivered()) {
         await forgetMedia(deps, job.tenantId, claimed.channel_account_id, payload.productImageId);
-        if (claimed.attempts < maxAttempts) {
-          await finish('queued', { error: `id de foto vencido: ${res.message}` });
-          throw new RetryableSendError(res.message);
-        }
+        media = await resolve();
+        if (!media.ok) return await mediaFailed(media);
+        res = await send(media.mediaId);
       }
     } else if (payload.kind === 'catalog') {
-      const media = await resolveCatalog(deps, job.tenantId, claimed.channel_account_id, payload.catalogId, sender);
-      if (!media.ok) {
-        if (media.authError) return await authFailed(media.message);
-        if (media.retryable && claimed.attempts < maxAttempts) {
-          await finish('queued', { error: media.message });
-          throw new RetryableSendError(media.message);
-        }
-        await finish('failed', { error: media.message });
-        return { result: 'failed', reason: 'media_upload_failed' };
-      }
-      res = await sender.media(payload.to, {
-        mediaType: media.mediaType,
-        id: media.mediaId,
-        filename: media.filename,
-        ...(payload.caption ? { caption: payload.caption } : {}),
-      });
-      // Un id guardado que Meta ya no reconoce se olvida y se reintenta subiendo de nuevo.
+      const resolve = () => resolveCatalog(deps, job.tenantId, claimed.channel_account_id, payload.catalogId, sender);
+      const send = (m: { mediaId: string; mediaType: 'image' | 'video' | 'document'; filename: string }) =>
+        sender.media(payload.to, {
+          mediaType: m.mediaType,
+          id: m.mediaId,
+          filename: m.filename,
+          ...(payload.caption ? { caption: payload.caption } : {}),
+        });
+      let media = await resolve();
+      if (!media.ok) return await mediaFailed(media);
+      res = await send(media);
+      // Igual que con las fotos: el id vencido se olvida y el catálogo se sube y reenvía ya.
       if (!res.ok && !res.authError && media.cached && !somethingDelivered()) {
         await withTenant(deps.pool, job.tenantId, (client) =>
           client.query('DELETE FROM catalog_media WHERE channel_account_id = $1 AND catalog_id = $2', [claimed.channel_account_id, payload.catalogId]),
         );
-        if (claimed.attempts < maxAttempts) {
-          await finish('queued', { error: `id del catálogo vencido: ${res.message}` });
-          throw new RetryableSendError(res.message);
-        }
+        media = await resolve();
+        if (!media.ok) return await mediaFailed(media);
+        res = await send(media);
       }
     } else if (payload.kind === 'file') {
       const file = await withTenant(deps.pool, job.tenantId, async (client) =>
