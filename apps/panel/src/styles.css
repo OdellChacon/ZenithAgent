@@ -419,6 +419,20 @@ a { color: var(--accent); }
 .msg video { display: block; max-width: 300px; width: 100%; border-radius: 11px; background: #000; }
 .msg audio { display: block; max-width: 260px; width: 100%; margin-top: 6px; }
 .msg .deleted { font-style: italic; }
+/* Mensaje citado por el cliente (como en WhatsApp): barra de color, quién y qué; foto a la derecha. */
+.msg .quote { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: stretch; gap: 8px; min-width: 0; max-width: 100%;
+              border-radius: 8px; overflow: hidden; background: color-mix(in oklch, var(--ink) 6%, transparent);
+              border-left: 3px solid var(--accent); }
+.msg .quote.customer { border-left-color: var(--hot); }
+.msg .quote:hover { background: color-mix(in oklch, var(--ink) 10%, transparent); }
+.msg .quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.msg .quote-text { display: grid; gap: 1px; padding: 5px 8px 6px 7px; min-width: 0; flex: 1; font-size: 12.5px; line-height: 1.35; }
+.msg .quote-text b { font-size: 11.5px; color: var(--accent); }
+.msg .quote.customer .quote-text b { color: var(--hot); }
+.msg .quote-text span { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.msg .quote img { flex: none; width: 52px; max-width: none; height: auto; min-height: 44px; object-fit: cover; border-radius: 0; }
+.msg.flash { animation: msg-flash 1.4s ease-out; }
+@keyframes msg-flash { 0%, 30% { box-shadow: 0 0 0 3px var(--accent-glow); } 100% { box-shadow: none; } }
 .file-link { display: inline-flex; gap: 8px; align-items: center; padding: 9px 12px; border-radius: 11px; background: var(--accent-soft); color: var(--accent); text-decoration: none; font-weight: 600; font-size: 13.5px; max-width: 260px; }
 .file-link svg { width: 18px; height: 18px; flex: none; }
 .file-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -470,9 +484,17 @@ button.chip.tag.on .muted { color: inherit; opacity: .8; }
 .field .label { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
 .field p { margin: 0; }
 .field textarea { resize: vertical; }
-.check { display: flex; gap: 8px; align-items: center; font-size: 14px; cursor: pointer; }
-.check input { accent-color: var(--accent); width: 16px; height: 16px; }
+/* Casilla con su texto (ficha del contacto). No usar .check: es la marca del selector de etiquetas. */
+.check-row { display: flex; gap: 8px; align-items: center; font-size: 14px; cursor: pointer; }
+.check-row input { accent-color: var(--accent); width: 16px; height: 16px; flex: none; margin: 0; }
 .contact-body .notice { margin: 0; }
+/* Borrar datos del cliente: al final de la ficha, separado del resto. */
+.danger-zone { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 8px; padding: 12px 14px;
+               border: 1px solid color-mix(in oklch, var(--danger) 30%, var(--line)); border-radius: var(--radius);
+               background: color-mix(in oklch, var(--danger) 5%, var(--panel-solid)); }
+.danger-zone p { margin: 2px 0 0; }
+.danger-zone .btn { display: inline-flex; align-items: center; gap: 6px; }
+.danger-zone .btn svg { width: 15px; height: 15px; }
 .conv-list { list-style: none; margin: 0; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--panel-solid); }
 
 /* ------------------------------------------------------------------ canales */

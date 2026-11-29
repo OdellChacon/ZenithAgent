@@ -195,6 +195,16 @@ describe('ubicaciones, contactos y notas de voz del cliente', () => {
     expect(e).toMatchObject({ kind: 'message', sharedContacts: [{ name: 'Arq. Luis Pérez', phones: ['584141234567'] }, { name: 'Sin nombre', phones: [] }] });
   });
 
+  it('guarda qué mensaje cita el cliente al responder; un reenvío (sin id) no cuenta como cita', () => {
+    expect(msg({ type: 'text', text: { body: '¿Y este en 60x120?' }, context: { from: '584140000001', id: 'wamid.FOTO1' } })).toMatchObject({
+      kind: 'message',
+      text: '¿Y este en 60x120?',
+      replyTo: { externalMessageId: 'wamid.FOTO1' },
+    });
+    expect(msg({ type: 'text', text: { body: 'Mira esto' }, context: { forwarded: true } })).not.toHaveProperty('replyTo');
+    expect(msg({ type: 'text', text: { body: 'Hola' } })).not.toHaveProperty('replyTo');
+  });
+
   it('traduce una nota de voz como audio para transcribir', () => {
     expect(msg({ type: 'audio', audio: { id: 'media-voz-1', mime_type: 'audio/ogg; codecs=opus', voice: true } })).toMatchObject({
       kind: 'message',

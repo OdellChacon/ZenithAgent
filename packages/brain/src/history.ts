@@ -12,6 +12,39 @@ export interface HistoryMessage {
   fileName?: string | null;
   /** Si el negocio mandó un catálogo: su nombre (para que el bot no lo vuelva a mandar). */
   catalogTitle?: string | null;
+  /** Mensaje que citó el cliente al responder ("¿y este en 60x60?" sobre una foto). */
+  replyTo?: QuotedMessage | null;
+}
+
+export interface QuotedMessage {
+  direction: 'in' | 'out';
+  author: string;
+  type: string;
+  /** null si el mensaje citado se borró. */
+  body: string | null;
+  catalogTitle?: string | null;
+}
+
+const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
+
+/**
+ * Nota para el modelo sobre el mensaje que cita el cliente. Lo importante es la foto: el cliente
+ * responde "¿y este?" a una de varias fotos, y sin la cita el bot no sabe cuál.
+ */
+export function describeQuote(q: QuotedMessage): string {
+  const body = q.body?.trim() ? clip(q.body.trim().replace(/\s+/g, ' '), 300) : null;
+  if (q.direction === 'out') {
+    if (q.catalogTitle?.trim()) return `[El cliente responde citando el catálogo que le mandaron: «${clip(q.catalogTitle.trim(), 120)}».]`;
+    if (q.type === 'image') return `[El cliente responde citando la foto que le mandaron${body ? ` de: ${body}` : ''}.]`;
+    if (q.type === 'video' || q.type === 'document') return `[El cliente responde citando un archivo que le mandaron${body ? ` («${body}»)` : ''}.]`;
+    if (q.type === 'template' || q.type === 'text') {
+      return body ? `[El cliente responde citando este mensaje del negocio: «${body}»]` : '[El cliente responde citando un mensaje del negocio que ya no está.]';
+    }
+    return '[El cliente responde citando un mensaje del negocio.]';
+  }
+  if (q.type === 'image' || q.type === 'video') return `[El cliente responde citando ${q.type === 'image' ? 'una foto' : 'un video'} que él mismo mandó antes.]`;
+  if (q.type === 'audio') return '[El cliente responde citando una nota de voz suya anterior.]';
+  return body ? `[El cliente responde citando un mensaje suyo anterior: «${body}»]` : '[El cliente responde citando un mensaje suyo anterior.]';
 }
 
 /** Foto del cliente lista para el modelo (JPEG en base64). */
@@ -92,6 +125,7 @@ export function toModelMessages(
     if (m.author === 'system') continue;
     const role = m.direction === 'in' ? 'user' : 'assistant';
     const blocks: Block[] = [];
+    if (m.direction === 'in' && m.replyTo) blocks.push({ type: 'text', text: describeQuote(m.replyTo) });
     const described = m.direction === 'in' ? describeForModel(m.type, m.body) : null;
     if (described) {
       blocks.push({ type: 'text', text: described });

@@ -98,6 +98,24 @@
   .line { display: flex; align-items: flex-end; gap: 7px; }
   .line.out { justify-content: flex-end; }
   .line .slot { width: 28px; flex: none; }
+  /* Responder citando un mensaje del negocio (como "Responder" en WhatsApp). */
+  .line.in { position: relative; }
+  .reply-btn { flex: none; align-self: center; width: 28px; height: 28px; border-radius: 50%; border: 0; display: grid; place-items: center;
+               background: rgba(127,127,127,.18); color: inherit; cursor: pointer; opacity: 0; transition: opacity .15s; }
+  .reply-btn svg { width: 15px; height: 15px; }
+  .line.in:hover .reply-btn, .reply-btn:focus-visible { opacity: .85; }
+  @media (hover: none) { .reply-btn { opacity: .6; } }
+  .line.in.has-quick .reply-btn { align-self: flex-start; }
+  .sim-quote { display: flex; gap: 6px; margin: -1px -2px 4px; padding: 5px 8px; border-radius: 7px; border-left: 4px solid #06cf9c;
+               background: rgba(0,0,0,.06); font-size: 12.5px; line-height: 1.3; white-space: normal; }
+  .sim-quote > span { display: grid; min-width: 0; }
+  .sim-quote b { color: #06a77d; font-size: 12px; }
+  .sim-quote i { font-style: normal; opacity: .75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sim-quote img { width: 38px; height: 38px; object-fit: cover; border-radius: 4px; margin-left: auto; }
+  .reply-bar { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 10px 0; background: var(--composer-bg); }
+  .reply-bar[hidden] { display: none; }
+  .reply-bar .sim-quote { flex: 1; margin: 0; min-width: 0; }
+  .reply-bar button { border: 0; background: none; color: inherit; font-size: 18px; line-height: 1; cursor: pointer; opacity: .7; padding: 4px; }
   .bubble { position: relative; max-width: 78%; padding: var(--pad); background: var(--in-bg); color: var(--in-ink); border-radius: var(--r); font-size: var(--msg-size);
             line-height: 1.36; white-space: pre-wrap; overflow-wrap: anywhere; box-shadow: var(--bubble-shadow); }
   .out .bubble { background: var(--out-bg); color: var(--out-ink); background-attachment: var(--out-attach, scroll); }
@@ -311,6 +329,7 @@
       </div>
       <header id="topbar" class="topbar"></header>
       <main id="chat" class="chat" aria-live="polite"></main>
+      <div id="reply-bar" class="reply-bar" hidden></div>
       <form id="composer" class="composer"></form>
       <input id="picker" type="file" accept="image/*" hidden>
       <div class="gesture" aria-hidden="true"><i></i></div>
@@ -381,6 +400,8 @@
   let pending = 0;
   let pendingTimer = null;
   let source = null;
+  /** Mensaje del negocio que el cliente va a citar al responder: { id, text, image }. */
+  let replying = null;
   const save = () => store.set('sim-state-v2', state);
 
   // ------------------------------------------------------------------ formato de texto
@@ -525,22 +546,22 @@
         const stamp = s === 'wa' ? `<span class="stamp">${timeOf(g.at)}${side === 'out' ? statusIcon(g) : ''}</span>` : '';
         const slot = s !== 'wa' && side === 'in' ? (last ? `<div class="avatar sm">${BUSINESS.initials}</div>` : '<span class="slot"></span>') : '';
         if (g.voice) {
-          html += `<div class="line ${side}">${slot}<div class="${cls} voice"${style}>`
+          html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls} voice"${style}>`
             + `<button type="button" class="play" data-play="${escape(g.id)}"${g.voice.url ? '' : ' disabled title="El audio ya no está disponible"'} aria-label="Reproducir nota de voz">${svg(playing === g.id ? 'pause' : 'play')}</button>`
             + `<span class="wave">${waveBars(g.id)}</span><span class="dur">${duration(g.voice.seconds)}</span>${stamp}</div></div>`;
         } else if (g.image) {
           // Foto con pie: en WhatsApp va dentro de la burbuja; en Instagram y Messenger, suelta.
           const caption = g.text ? `<div class="caption">${formatText(g.text, s === 'wa')}${stamp}</div>` : stamp ? `<div class="caption only-stamp">${stamp}</div>` : '';
-          html += `<div class="line ${side}">${slot}<div class="${cls} photo"${style}><img src="${escape(g.image)}" alt="${escape(g.text || (side === 'out' ? 'Foto enviada' : 'Foto del producto'))}" loading="lazy">${caption}</div></div>`;
+          html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls} photo"${style}><img src="${escape(g.image)}" alt="${escape(g.text || (side === 'out' ? 'Foto enviada' : 'Foto del producto'))}" loading="lazy">${caption}</div></div>`;
         } else if (g.file) {
           // Video o documento (catálogo, PDF, Office) que mandó un asesor o el bot.
           if (g.file.kind === 'video') {
             const caption = g.text ? `<div class="caption">${formatText(g.text, s === 'wa')}${stamp}</div>` : stamp ? `<div class="caption only-stamp">${stamp}</div>` : '';
-            html += `<div class="line ${side}">${slot}<div class="${cls} photo"${style}><video src="${escape(g.file.url)}" controls preload="metadata"></video>${caption}</div></div>`;
+            html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls} photo"${style}><video src="${escape(g.file.url)}" controls preload="metadata"></video>${caption}</div></div>`;
           } else {
             const doc = docInfo(g.file);
             const caption = g.text ? `<div class="doc-caption">${formatText(g.text, s === 'wa')}</div>` : '';
-            html += `<div class="line ${side}">${slot}<div class="${cls} file"${style}>`
+            html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls} file"${style}>`
               + `<a class="doc" href="${escape(g.file.url)}" target="_blank" rel="noopener" title="Abrir ${escape(g.file.name)}">`
               + `<span class="doc-icon" data-kind="${doc.kind}"><b>${escape(doc.ext)}</b></span>`
               + `<span class="doc-text"><span class="doc-name">${escape(g.file.name)}</span><span class="doc-sub">${escape(doc.sub)}</span></span>`
@@ -550,9 +571,9 @@
         } else if (g.buttons && g.buttons.length && side === 'in') {
           // Solo se puede tocar un botón una vez; después quedan como recuerdo.
           const quick = g.buttons.map((b) => `<button type="button" data-quick="${escape(b)}"${g.answered ? ' disabled' : ''} data-for="${escape(g.id)}">${escape(b)}</button>`).join('');
-          html += `<div class="line ${side} has-quick">${slot}<div class="${cls}"${style}>${formatText(g.text, s === 'wa')}${stamp}</div><div class="quick">${quick}</div></div>`;
+          html += `<div${lineId(g, side)} class="line ${side} has-quick">${slot}<div class="${cls}"${style}>${formatText(g.text, s === 'wa')}${stamp}</div><div class="quick">${quick}</div></div>`;
         } else {
-          html += `<div class="line ${side}">${slot}<div class="${cls}"${style}>${formatText(g.text, s === 'wa')}${stamp}</div></div>`;
+          html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls}"${style}>${g.quote ? quoteHtml(g.quote) : ''}${formatText(g.text, s === 'wa')}${stamp}</div></div>`;
         }
       });
       html += `</div>`;
@@ -569,8 +590,39 @@
     }
 
     chat.innerHTML = html;
+    // Botón "Responder" junto a cada mensaje del negocio.
+    chat.querySelectorAll('.line.in[data-id]').forEach((line) => {
+      line.insertAdjacentHTML('beforeend', `<button type="button" class="reply-btn" data-reply="${escape(line.dataset.id)}" title="Responder" aria-label="Responder a este mensaje">`
+        + '<svg viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z" fill="currentColor"/></svg></button>');
+    });
     chat.scrollTop = chat.scrollHeight;
   }
+
+  /** Solo los mensajes del negocio llevan id (es el que guarda el sistema): se pueden citar. */
+  function lineId(g, side) { return side === 'in' && g.id ? ` data-id="${escape(g.id)}"` : ''; }
+
+  function quoteHtml(q) {
+    return `<div class="sim-quote"><span><b>${escape(BUSINESS.name)}</b><i>${escape(q.text)}</i></span>${q.image ? `<img src="${escape(q.image)}" alt="">` : ''}</div>`;
+  }
+
+  function renderReplyBar() {
+    const bar = $('reply-bar');
+    bar.hidden = !replying;
+    bar.innerHTML = replying ? `${quoteHtml(replying)}<button type="button" data-cancel-reply aria-label="Cancelar respuesta">×</button>` : '';
+  }
+
+  $('chat').addEventListener('click', (e) => {
+    const btn = e.target.closest && e.target.closest('[data-reply]');
+    if (!btn) return;
+    const m = state.messages.find((x) => x.id === btn.dataset.reply);
+    if (!m) return;
+    replying = { id: m.id, text: m.text || (m.image ? 'Foto' : m.file ? m.file.name : 'Mensaje'), ...(m.image ? { image: m.image } : {}) };
+    renderReplyBar();
+    $('input').focus();
+  });
+  $('reply-bar').addEventListener('click', (e) => {
+    if (e.target.closest && e.target.closest('[data-cancel-reply]')) { replying = null; renderReplyBar(); }
+  });
 
   function renderPanel() {
     document.querySelectorAll('[data-skin]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.skin === state.skin)));
@@ -652,10 +704,12 @@
     // En WhatsApp el botón verde es el micrófono mientras la caja está vacía.
     if (!text) { if (state.skin === 'wa') void startRecording(); return; }
     input.value = ''; autosize(); toggleComposer(); input.focus();
-    const msg = { id: 'c' + Date.now(), kind: 'customer', text, at: new Date().toISOString(), status: 'sending' };
+    const quote = replying;
+    replying = null; renderReplyBar();
+    const msg = { id: 'c' + Date.now(), kind: 'customer', text, at: new Date().toISOString(), status: 'sending', ...(quote ? { quote } : {}) };
     void deliver(msg, () => fetch('/api/send', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', text, channel: channel() }),
+      body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', text, channel: channel(), ...(quote ? { replyTo: quote.id } : {}) }),
     }));
   });
 

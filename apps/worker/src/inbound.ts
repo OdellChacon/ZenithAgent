@@ -163,12 +163,16 @@ async function storeMessage(
   const type = event.media?.[0]?.type ?? (event.location ? 'location' : event.sharedContacts ? 'contacts' : 'text');
   const body = event.location ? locationText(event.location) : event.sharedContacts ? contactsText(event.sharedContacts) : (event.text ?? null);
   const attachments = event.location ? [{ location: event.location }] : event.sharedContacts ? [{ contacts: event.sharedContacts }] : (event.media ?? []);
+  // Si cita un mensaje, se guarda cuál, siempre que sea de una conversación de este mismo cliente.
   const inserted = await client.query<{ id: string }>(
-    `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, attachments, external_message_id, created_at)
-     VALUES ($1, $2, 'in', 'customer', $3, $4, $5, $6, $7)
+    `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, attachments, external_message_id, created_at, reply_to_message_id)
+     VALUES ($1, $2, 'in', 'customer', $3, $4, $5, $6, $7,
+             (SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id
+               WHERE $8::text IS NOT NULL AND m.tenant_id = $1 AND m.external_message_id = $8 AND c.contact_id = $9
+               LIMIT 1))
      ON CONFLICT (tenant_id, external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING
      RETURNING id`,
-    [tenantId, conversationId, type, body, JSON.stringify(attachments), event.externalMessageId ?? null, event.occurredAt],
+    [tenantId, conversationId, type, body, JSON.stringify(attachments), event.externalMessageId ?? null, event.occurredAt, event.replyTo?.externalMessageId ?? null, contactId],
   );
 
   let messageId = inserted.rows[0]?.id;

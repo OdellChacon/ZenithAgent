@@ -30,6 +30,8 @@ const messagingSchema = z
         app_id: z.union([z.number(), z.string()]).optional(),
         quick_reply: z.object({ payload: z.string().optional() }).passthrough().optional(),
         attachments: z.array(attachmentSchema).optional(),
+        // Respuesta citando un mensaje. En Instagram también puede citar una historia (sin mid).
+        reply_to: z.object({ mid: z.string().optional() }).passthrough().optional(),
       })
       .passthrough()
       .optional(),
@@ -163,6 +165,7 @@ function toEvents(channel: Channel, accountId: string, raw: unknown): ParsedEven
     externalEventId: `msg:${msg.mid}`,
     externalMessageId: msg.mid,
     from: { externalUserId: m.sender.id },
+    ...(msg.reply_to?.mid ? { replyTo: { externalMessageId: msg.reply_to.mid } } : {}),
   };
   if (text !== undefined && text !== '') return [{ ...event, text, ...(media.length ? { media } : {}) }];
   if (media.length) return [{ ...event, media }];

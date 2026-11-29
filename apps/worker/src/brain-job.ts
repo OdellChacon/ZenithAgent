@@ -141,13 +141,20 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
       job.tenantId,
     ]);
     const history = await client.query<Snapshot['history'][number]>(
-      `SELECT id, direction, author, type, body, external_media_id, media_url, mime_type, file_name AS "fileName", catalog_title AS "catalogTitle" FROM (
-         SELECT id, direction, author, type, body, seq,
-                nullif(attachments->0->>'externalMediaId', '') AS external_media_id, attachments->0->>'url' AS media_url,
-                attachments->0->>'mimeType' AS mime_type, attachments->0->>'filename' AS file_name,
-                CASE WHEN attachments->0 ? 'catalogId' THEN attachments->0->>'title' END AS catalog_title
-           FROM messages
-          WHERE conversation_id = $1 AND deleted_at IS NULL ORDER BY seq DESC LIMIT $2) recent
+      `SELECT id, direction, author, type, body, external_media_id, media_url, mime_type, file_name AS "fileName", catalog_title AS "catalogTitle",
+              reply_to AS "replyTo" FROM (
+         SELECT m.id, m.direction, m.author, m.type, m.body, m.seq,
+                nullif(m.attachments->0->>'externalMediaId', '') AS external_media_id, m.attachments->0->>'url' AS media_url,
+                m.attachments->0->>'mimeType' AS mime_type, m.attachments->0->>'filename' AS file_name,
+                CASE WHEN m.attachments->0 ? 'catalogId' THEN m.attachments->0->>'title' END AS catalog_title,
+                -- Mensaje que cita el cliente (si lo borraron, se sabe que citó algo pero no qué decía).
+                CASE WHEN q.id IS NOT NULL THEN jsonb_build_object(
+                  'direction', q.direction, 'author', q.author, 'type', q.type,
+                  'body', CASE WHEN q.deleted_at IS NULL THEN q.body END,
+                  'catalogTitle', CASE WHEN q.attachments->0 ? 'catalogId' THEN q.attachments->0->>'title' END) END AS reply_to
+           FROM messages m
+           LEFT JOIN messages q ON q.id = m.reply_to_message_id
+          WHERE m.conversation_id = $1 AND m.deleted_at IS NULL ORDER BY m.seq DESC LIMIT $2) recent
         ORDER BY seq`,
       [job.conversationId, deps.historyLimit ?? 30],
     );

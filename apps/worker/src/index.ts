@@ -17,7 +17,7 @@ import {
   WORKER_HEARTBEAT_KEY,
   WORKER_HEARTBEAT_STALE_MS,
 } from '@zenith/core';
-import { createPool, reclaimStaleWebhookEvents } from '@zenith/db';
+import { createPool, purgeOldWebhookEvents, reclaimStaleWebhookEvents } from '@zenith/db';
 import { processBrainJob } from './brain-job.js';
 import { processInboundEvent } from './inbound.js';
 import { processOutbound } from './outbound.js';
@@ -315,6 +315,22 @@ async function healthTick() {
 const healthTimer = setInterval(healthTick, 60 * 60_000);
 void healthTick();
 
+/**
+ * Limpieza de los eventos de Meta ya procesados con más de 30 días (ver purgeOldWebhookEvents).
+ * La política de privacidad cuenta con esto. Cada hora; casi siempre no hay nada que borrar.
+ */
+const WEBHOOK_EVENTS_KEEP_DAYS = 30;
+async function purgeTick() {
+  try {
+    const deleted = await purgeOldWebhookEvents(pool, { olderThanDays: WEBHOOK_EVENTS_KEEP_DAYS });
+    if (deleted) log.info({ deleted, keepDays: WEBHOOK_EVENTS_KEEP_DAYS }, 'eventos de Meta viejos borrados');
+  } catch (err) {
+    log.error({ err: (err as Error).message }, 'falló la limpieza de eventos de Meta');
+  }
+}
+const purgeTimer = setInterval(purgeTick, 60 * 60_000);
+void purgeTick();
+
 /** Señal de vida para /healthz de la API (y el monitor externo que la consulta). */
 async function heartbeat() {
   try {
@@ -331,6 +347,7 @@ const shutdown = async () => {
   clearInterval(sweepTimer);
   clearInterval(followupTimer);
   clearInterval(healthTimer);
+  clearInterval(purgeTimer);
   await Promise.all([inboundWorker.close(), brainWorker.close(), outboundWorker.close(), notifyWorker.close()]);
   await Promise.all([inboundQueue.close(), brainQueue.close(), outboundQueue.close(), notifyQueue.close()]);
   connection.disconnect();

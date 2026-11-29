@@ -33,6 +33,15 @@ describe('parseMetaMessagingWebhook', () => {
     });
   });
 
+  it('guarda qué mensaje cita el cliente; responder a una historia de Instagram (sin mid) no cuenta', () => {
+    const [cited] = parseMetaMessagingWebhook(webhook('page', PAGE, [event({ message: { mid: 'm_2', text: '¿Y ese?', reply_to: { mid: 'm_foto' } } })]));
+    expect(cited).toMatchObject({ kind: 'message', text: '¿Y ese?', replyTo: { externalMessageId: 'm_foto' } });
+    const [story] = parseMetaMessagingWebhook(
+      webhook('instagram', PAGE, [event({ message: { mid: 'm_3', text: 'Qué lindo', reply_to: { story: { id: 's1', url: 'https://x' } } } })]),
+    );
+    expect(story).not.toHaveProperty('replyTo');
+  });
+
   it('traduce fotos, audios y archivos de Instagram con su url del CDN', () => {
     const [e] = parseMetaMessagingWebhook(
       webhook('instagram', IG, [

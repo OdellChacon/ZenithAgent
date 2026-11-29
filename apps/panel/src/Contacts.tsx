@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, CHANNEL_LABELS, REASON_LABELS, type ContactDetail, type ContactSummary } from './api';
 import { TagChip, TagEditor, tagDef, tagLabel, useTagCatalog } from './tags';
 import { TagManager } from './TagManager';
@@ -7,6 +7,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { ContactRound, SearchX, UsersRound } from 'lucide-react';
 import { Avatar, Icon } from './ui';
 import { EmptyState } from './EmptyState';
+import { ConfirmDialog } from './Modal';
+import { playSound } from './sounds';
 
 /** Señales que salen de los datos (no las escribe nadie): ayudan a priorizar. */
 function Signals({ c }: { c: ContactSummary }) {
@@ -32,11 +34,14 @@ function interestLine(c: ContactSummary): string | null {
 export function Contacts({
   tick,
   selected,
+  canDelete,
   onSelect,
   onOpenConversation,
 }: {
   tick: number;
   selected: string | null;
+  /** El dueño y los administradores pueden borrar los datos de un cliente. */
+  canDelete: boolean;
   onSelect: (id: string | null) => void;
   onOpenConversation: (id: string) => void;
 }) {
@@ -181,8 +186,13 @@ export function Contacts({
           key={selected}
           id={selected}
           tick={tick}
+          canDelete={canDelete}
           onClose={() => onSelect(null)}
           onChanged={() => setReload((r) => r + 1)}
+          onDeleted={() => {
+            setReload((r) => r + 1);
+            onSelect(null);
+          }}
           onOpenConversation={onOpenConversation}
         />
       ) : (
@@ -203,14 +213,18 @@ export function Contacts({
 function ContactPane({
   id,
   tick,
+  canDelete,
   onClose,
   onChanged,
+  onDeleted,
   onOpenConversation,
 }: {
   id: string;
   tick: number;
+  canDelete: boolean;
   onClose: () => void;
   onChanged: () => void;
+  onDeleted: () => void;
   onOpenConversation: (id: string) => void;
 }) {
   const [data, setData] = useState<ContactDetail | null>(null);
@@ -219,6 +233,11 @@ function ContactPane({
   const [draft, setDraft] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Mientras se borra, el aviso en vivo del propio borrado no debe mostrar "no existe".
+  const gone = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -229,7 +248,7 @@ function ContactPane({
         setData(d);
         setError(null);
       })
-      .catch((err) => !cancelled && setError(err instanceof ApiError && err.status === 404 ? 'Este contacto no existe.' : 'No se pudo cargar.'));
+      .catch((err) => !cancelled && !gone.current && setError(err instanceof ApiError && err.status === 404 ? 'Este contacto no existe.' : 'No se pudo cargar.'));
     return () => {
       cancelled = true;
     };
@@ -256,6 +275,24 @@ function ContactPane({
 
   const notes = draft ?? data.notes ?? '';
   const notesChanged = draft !== null && draft.trim() !== (data.notes ?? '');
+
+  const removeContact = async () => {
+    setDeleting(true);
+    setDeleteError(null);
+    gone.current = true;
+    try {
+      await api.deleteContact(id);
+      playSound('remove');
+      setConfirming(false);
+      onDeleted();
+    } catch (err) {
+      gone.current = false;
+      playSound('error');
+      setDeleteError(err instanceof ApiError ? err.message : 'No se pudo borrar. Intenta de nuevo.');
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   return (
     <section className="conversation contact-pane" aria-label={`Ficha de ${data.name}`}>
@@ -309,7 +346,7 @@ function ContactPane({
           </div>
         )}
 
-        <label className="check">
+        <label className="check-row">
           <input
             type="checkbox"
             checked={data.optOutFollowups}
@@ -353,7 +390,63 @@ function ContactPane({
             ))}
           </ul>
         </div>
+
+        {canDelete && (
+          <div className="danger-zone">
+            <div>
+              <b>Borrar datos del cliente</b>
+              <p className="muted small">Para cuando el cliente pide que borren sus datos. No se puede deshacer.</p>
+            </div>
+            <button
+              className="btn danger-btn"
+              type="button"
+              onClick={() => {
+                setDeleteError(null);
+                setConfirming(true);
+                playSound('warn');
+              }}
+            >
+              {Icon.trash} Borrar datos
+            </button>
+          </div>
+        )}
       </div>
+
+      <ConfirmDialog
+        open={confirming}
+        title="¿Borrar los datos de este cliente?"
+        message="Se borra todo lo que el sistema tiene de esta persona. No se puede deshacer."
+        item={
+          <>
+            <Avatar name={data.name} />
+            <span>
+              <b title={data.name}>{data.name}</b>
+              <span className="muted small">
+                {data.channels.map((ch) => CHANNEL_LABELS[ch] ?? ch).join(' · ') || 'Sin canal'}
+                {data.phone ? ` · +${data.phone}` : ''}
+              </span>
+            </span>
+          </>
+        }
+        consequences={[
+          {
+            kind: 'lose',
+            text: `${data.conversations.length === 1 ? 'Su conversación' : `Sus ${data.conversations.length} conversaciones`}, con los mensajes, fotos, notas de voz y documentos.`,
+          },
+          { kind: 'lose', text: 'Sus etiquetas, notas del equipo y seguimientos pendientes.' },
+          { kind: 'keep', text: 'El chat sigue en el teléfono del cliente y en las apps de Meta. Si vuelve a escribir, empieza de cero.' },
+          { kind: 'keep', text: 'Las copias de seguridad lo guardan hasta 14 días más.' },
+        ]}
+        confirmLabel="Sí, borrar datos"
+        busyLabel="Borrando…"
+        busy={deleting}
+        error={deleteError}
+        onConfirm={removeContact}
+        onCancel={() => {
+          setConfirming(false);
+          playSound('close');
+        }}
+      />
     </section>
   );
 }

@@ -1,0 +1,28 @@
+/* Páginas públicas de privacidad y borrado de datos (las pide Meta para publicar la app). */
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7f2;
+  --ink: #1f2a22;
+  --muted: #5b675e;
+  --line: #dfe3d8;
+  --accent: #3f7a3a;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #151a16; --ink: #e6ebe3; --muted: #a2ad9f; --line: #2d362f; --accent: #9ccc65; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 16px/1.65 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+main { max-width: 720px; margin: 0 auto; padding: 48px 20px 72px; }
+.brand { margin: 0 0 6px; font-size: 13px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+h1 { margin: 0; font-size: clamp(28px, 6vw, 38px); line-height: 1.15; }
+.date { margin: 8px 0 28px; color: var(--muted); font-size: 14px; }
+h2 { margin: 36px 0 8px; padding-top: 20px; border-top: 1px solid var(--line); font-size: 19px; }
+p, li { overflow-wrap: anywhere; }
+ul, ol { padding-left: 22px; }
+li { margin: 6px 0; }
+a { color: var(--accent); }

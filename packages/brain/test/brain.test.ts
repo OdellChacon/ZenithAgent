@@ -10,6 +10,7 @@ import {
   runBrainTurn,
   TenantSettingsError,
   pendingCustomerImages,
+  describeQuote,
   completeListing,
   coreName,
   wasNamed,
@@ -206,6 +207,31 @@ describe('toModelMessages', () => {
     expect(pendingCustomerImages(old)).toEqual([]); // demasiado vieja
     const many = Array.from({ length: 5 }, (_, i) => ({ id: `i${i}`, direction: 'in' as const, author: 'customer' as const, type: 'image', body: null }));
     expect(pendingCustomerImages(many).map((m) => m.id)).toEqual(['i2', 'i3', 'i4']);
+  });
+
+  it('le dice al modelo qué foto, catálogo o mensaje citó el cliente', () => {
+    const out = toModelMessages([
+      { direction: 'in', author: 'customer', type: 'text', body: 'Busco porcelanato tipo madera' },
+      { direction: 'out', author: 'bot', type: 'image', body: 'Porcelanato Roble 60x60' },
+      { direction: 'out', author: 'bot', type: 'image', body: 'Porcelanato Nogal 20x120' },
+      {
+        direction: 'in',
+        author: 'customer',
+        type: 'text',
+        body: '¿Y este en 60x120?',
+        replyTo: { direction: 'out', author: 'bot', type: 'image', body: 'Porcelanato Roble 60x60' },
+      },
+    ]);
+    expect(out.at(-1)).toEqual({
+      role: 'user',
+      content: '[El cliente responde citando la foto que le mandaron de: Porcelanato Roble 60x60.]\n\n¿Y este en 60x120?',
+    });
+    expect(describeQuote({ direction: 'out', author: 'agent', type: 'document', body: null, catalogTitle: 'Grifería 2026' })).toBe(
+      '[El cliente responde citando el catálogo que le mandaron: «Grifería 2026».]',
+    );
+    expect(describeQuote({ direction: 'out', author: 'bot', type: 'text', body: null })).toContain('ya no está');
+    expect(describeQuote({ direction: 'in', author: 'customer', type: 'image', body: null })).toContain('una foto que él mismo mandó');
+    expect(describeQuote({ direction: 'out', author: 'bot', type: 'text', body: 'x'.repeat(500) }).length).toBeLessThan(380);
   });
 
   it('nunca termina en un mensaje del negocio', () => {

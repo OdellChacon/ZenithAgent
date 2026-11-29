@@ -70,6 +70,8 @@ const messageSchema = z
       .optional(),
     edit: editSchema.optional(),
     revoke: revokeSchema.optional(),
+    // Respuesta citando un mensaje (id del citado). También llega en reenvíos, sin id.
+    context: z.object({ id: z.string().optional(), from: z.string().optional() }).passthrough().optional(),
   })
   .passthrough();
 
@@ -241,6 +243,7 @@ function toMessageEvent(msg: WaMessage, phoneNumberId: string, displayName: stri
     kind: 'message',
     occurredAt: toIso(msg.timestamp),
     from: { externalUserId: msg.from, phone: msg.from, ...(displayName ? { displayName } : {}) },
+    ...(msg.context?.id ? { replyTo: { externalMessageId: msg.context.id } } : {}),
   };
 
   if (msg.type === 'text' && msg.text) return { ...base, text: msg.text.body };

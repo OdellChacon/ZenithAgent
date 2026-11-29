@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type pg from 'pg';
 import { parseWhatsAppWebhook } from '@zenith/channel-whatsapp';
 import { parseMetaMessagingWebhook } from '@zenith/channel-meta';
-import { insertWebhookEvent, reclaimStaleWebhookEvents, withTenant, type Pool } from '@zenith/db';
+import { insertWebhookEvent, purgeOldWebhookEvents, reclaimStaleWebhookEvents, withTenant, type Pool } from '@zenith/db';
 import { processInboundEvent } from '../src/inbound.js';
 import { hasDb, seedTenant, setupDb } from '../../../packages/db/test/helpers.js';
 import { accountUpdateWebhook, echoWebhook, historyWebhook, stateSyncWebhook, statusWebhook, textWebhook } from '../../../packages/channel-whatsapp/test/fixtures.js';
@@ -88,6 +88,48 @@ describe.skipIf(!hasDb)('worker de entrada', () => {
 
     const { rows } = await owner.query('SELECT status FROM webhook_events WHERE id = $1', [id]);
     expect(rows[0]?.status).toBe('processed');
+  });
+
+  it('guarda qué mensaje citó el cliente, solo si es de una conversación suya', async () => {
+    const [first] = await ingest(webhook({ from: '584140000051', timestamp: nowTs() }));
+    const o = await processInboundEvent(app, first!);
+    if (o.result !== 'message') throw new Error('se esperaba un mensaje');
+    const wamid = `wamid.FOTO${Date.now()}`;
+    const photo = (
+      await owner.query<{ id: string }>(
+        `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, external_message_id) VALUES ($1, $2, 'out', 'bot', 'image', 'Roble 60x60', $3) RETURNING id`,
+        [t.tenantId, o.conversationId, wamid],
+      )
+    ).rows[0]!.id;
+
+    const quoting = (from: string) => {
+      const payload = webhook({ from, timestamp: nowTs(), body: '¿Y este en 60x120?' });
+      const value = payload.entry[0]!.changes[0]!.value as { messages: Record<string, unknown>[] };
+      value.messages[0]!.context = { from: t.phoneNumberId, id: wamid };
+      return payload;
+    };
+    const [reply] = await ingest(quoting('584140000051'));
+    const r = await processInboundEvent(app, reply!);
+    if (r.result !== 'message') throw new Error('se esperaba un mensaje');
+    const stored = await owner.query('SELECT reply_to_message_id FROM messages WHERE id = $1', [r.messageId]);
+    expect(stored.rows[0].reply_to_message_id).toBe(photo);
+
+    // Otro cliente que cita ese id (no es de su conversación): no se enlaza.
+    const [stranger] = await ingest(quoting('584140000052'));
+    const s = await processInboundEvent(app, stranger!);
+    if (s.result !== 'message') throw new Error('se esperaba un mensaje');
+    expect((await owner.query('SELECT reply_to_message_id FROM messages WHERE id = $1', [s.messageId])).rows[0].reply_to_message_id).toBeNull();
+  });
+
+  it('borra los eventos de Meta ya terminados de más de 30 días y deja los recientes y los pendientes', async () => {
+    const ids = await ingest(webhook({ from: '584140000061', timestamp: nowTs() }));
+    const [oldDone, oldPending, recent] = [...ids, ...(await ingest(webhook({ from: '584140000062', timestamp: nowTs() }))), ...(await ingest(webhook({ from: '584140000063', timestamp: nowTs() })))];
+    await owner.query(`UPDATE webhook_events SET status = 'processed', received_at = now() - interval '31 days' WHERE id = $1`, [oldDone]);
+    await owner.query(`UPDATE webhook_events SET status = 'received', received_at = now() - interval '31 days' WHERE id = $1`, [oldPending]);
+    await owner.query(`UPDATE webhook_events SET status = 'processed' WHERE id = $1`, [recent]);
+    expect(await purgeOldWebhookEvents(app, { olderThanDays: 30, batch: 1 })).toBeGreaterThanOrEqual(1);
+    const left = (await owner.query<{ id: string }>('SELECT id FROM webhook_events WHERE id = ANY($1)', [[oldDone, oldPending, recent]])).rows.map((r) => r.id);
+    expect(left.sort()).toEqual([oldPending, recent].sort());
   });
 
   it('un segundo mensaje del mismo cliente va a la misma conversación', async () => {

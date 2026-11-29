@@ -90,6 +90,31 @@ export async function reclaimStaleWebhookEvents(
   return rows.map((r) => r.id);
 }
 
+/**
+ * Borra los eventos ya terminados (procesados, ignorados o fallidos) que llegaron hace más de
+ * `olderThanDays` días. Guardan el mensaje tal como lo mandó Meta y solo sirven para reprocesar
+ * algo que falló; lo que importa ya quedó en conversaciones y mensajes. Va por tandas para no
+ * trabar la tabla. Devuelve cuántos borró.
+ */
+export async function purgeOldWebhookEvents(pool: Pool, opts: { olderThanDays: number; batch?: number; maxBatches?: number }): Promise<number> {
+  const batch = opts.batch ?? 1000;
+  let total = 0;
+  for (let i = 0; i < (opts.maxBatches ?? 50); i++) {
+    const { rowCount } = await pool.query(
+      `DELETE FROM webhook_events
+        WHERE id IN (
+          SELECT id FROM webhook_events
+           WHERE received_at < now() - make_interval(days => $1)
+             AND status IN ('processed', 'ignored', 'failed')
+           LIMIT $2)`,
+      [opts.olderThanDays, batch],
+    );
+    total += rowCount ?? 0;
+    if ((rowCount ?? 0) < batch) break;
+  }
+  return total;
+}
+
 export async function resolveChannelAccount(
   pool: Pool,
   channel: Channel,

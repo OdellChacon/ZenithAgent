@@ -130,7 +130,7 @@ export function App() {
       ) : route.section === 'catalogs' ? (
         <Catalogs tick={tick} />
       ) : route.section === 'contacts' ? (
-        <Contacts tick={tick} selected={selected} onSelect={(id) => go({ section: 'contacts', id })} onOpenConversation={open} />
+        <Contacts tick={tick} selected={selected} canDelete={me.role !== 'agent'} onSelect={(id) => go({ section: 'contacts', id })} onOpenConversation={open} />
       ) : (
         <div className={`workspace ${selected ? 'has-selection' : ''}`}>
           <Inbox me={me} tick={tick} selected={selected} onSelect={open} />

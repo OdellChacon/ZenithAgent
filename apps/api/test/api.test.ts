@@ -404,6 +404,75 @@ describe.skipIf(!hasDb)('API del panel', () => {
     expect((await get('/api/v1/contact-tags', ajeno.cookie)).json().items).toEqual([]);
   });
 
+  it('muestra el mensaje que citó el cliente al responder', async () => {
+    const convId = await seedConversation(t.tenantId, t.channelAccountId, { name: 'Cliente Cita' });
+    const photo = (
+      await owner.query<{ id: string }>(
+        `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, attachments) VALUES ($1, $2, 'out', 'bot', 'image', 'Porcelanato Roble 60x60', $3) RETURNING id`,
+        [t.tenantId, convId, JSON.stringify([{ productImageId: randomUUID() }])],
+      )
+    ).rows[0]!.id;
+    await owner.query(
+      `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, reply_to_message_id) VALUES ($1, $2, 'in', 'customer', 'text', '¿Y este en 60x120?', $3)`,
+      [t.tenantId, convId, photo],
+    );
+    const { cookie } = await login(users.ana.email);
+    const messages = (await app.inject({ method: 'GET', url: `/api/v1/conversations/${convId}`, headers: headers(cookie) })).json().messages;
+    expect(messages.at(-1)).toMatchObject({ body: '¿Y este en 60x120?', replyTo: { id: photo, author: 'bot', type: 'image', body: 'Porcelanato Roble 60x60', catalogTitle: null } });
+    expect(messages.at(-1).replyTo.imageId).toEqual(expect.any(String));
+    expect(messages[0].replyTo).toBeNull();
+  });
+
+  it('el dueño o un administrador borra los datos de un cliente que lo pide; un asesor no', async () => {
+    const convId = await seedConversation(t.tenantId, t.channelAccountId, { name: 'Cliente Borrar' });
+    const { contact_id: contactId, external_user_id: customer } = (
+      await owner.query<{ contact_id: string; external_user_id: string }>(
+        `SELECT c.contact_id, ci.external_user_id FROM conversations c JOIN contact_identities ci ON ci.contact_id = c.contact_id WHERE c.id = $1`,
+        [convId],
+      )
+    ).rows[0]!;
+    await owner.query(`INSERT INTO message_files (tenant_id, conversation_id, media_type, mime_type, filename, bytes, sha256, data) VALUES ($1, $2, 'document', 'application/pdf', 'plano.pdf', 1, 'x', $3)`, [
+      t.tenantId,
+      convId,
+      Buffer.from('x'),
+    ]);
+    // Eventos de Meta: del cliente en este negocio (se borran), del mismo número en otro negocio y de otro cliente (quedan).
+    const event = (account: string, from: string) =>
+      owner.query<{ id: string }>(
+        `INSERT INTO webhook_events (channel, external_event_id, channel_external_account_id, kind, normalized, payload, status)
+         VALUES ('whatsapp', $1, $2, 'message', $3, '{}', 'processed') RETURNING id`,
+        [`msg:${randomUUID()}`, account, JSON.stringify({ from: { externalUserId: from }, text: 'Hola' })],
+      );
+    const mine = (await event(t.phoneNumberId, customer)).rows[0]!.id;
+    const otherTenant = (await event(other.phoneNumberId, customer)).rows[0]!.id;
+    const otherCustomer = (await event(t.phoneNumberId, `${customer}9`)).rows[0]!.id;
+
+    const del = (cookie: string, id = contactId) => app.inject({ method: 'DELETE', url: `/api/v1/contacts/${id}`, headers: headers(cookie) });
+    expect((await del((await login(users.ana.email)).cookie)).statusCode).toBe(403);
+    expect((await del((await login(users.ajeno.email)).cookie)).statusCode).toBe(403);
+    const admin = await login(users.admin.email);
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/contacts/${contactId}`, headers: headers(admin.cookie, false) })).statusCode).toBe(403);
+    published.length = 0;
+    expect((await del(admin.cookie)).statusCode).toBe(200);
+    expect(published).toEqual(expect.arrayContaining([{ type: 'contact.deleted', contactId }, { type: 'conversation.updated', conversationId: convId }]));
+
+    for (const [table, column, id] of [
+      ['contacts', 'id', contactId],
+      ['contact_identities', 'contact_id', contactId],
+      ['conversations', 'id', convId],
+      ['messages', 'conversation_id', convId],
+      ['handoffs', 'conversation_id', convId],
+      ['message_files', 'conversation_id', convId],
+    ] as const) {
+      expect((await owner.query(`SELECT 1 FROM ${table} WHERE ${column} = $1`, [id])).rowCount, table).toBe(0);
+    }
+    const left = (await owner.query<{ id: string }>('SELECT id FROM webhook_events WHERE id = ANY($1)', [[mine, otherTenant, otherCustomer]])).rows.map((r) => r.id);
+    expect(left.sort()).toEqual([otherTenant, otherCustomer].sort());
+    expect((await del(admin.cookie)).statusCode).toBe(404);
+    expect((await del(admin.cookie, 'no-es-uuid')).statusCode).toBe(404);
+    await owner.query('DELETE FROM webhook_events WHERE id = ANY($1)', [[otherTenant, otherCustomer]]);
+  });
+
   it('administra etiquetas con color, grupos de una sola opción, renombrar, fusionar y borrar', async () => {
     const convId = await seedConversation(t.tenantId, t.channelAccountId, { name: 'Ernesto Etiquetas' });
     const contactId = (await owner.query<{ contact_id: string }>('SELECT contact_id FROM conversations WHERE id = $1', [convId])).rows[0]!.contact_id;

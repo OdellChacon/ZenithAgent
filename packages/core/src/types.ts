@@ -70,6 +70,8 @@ export interface ParsedEvent {
   to?: { externalUserId: string; displayName?: string; phone?: string };
   /** Id del mensaje en la plataforma (`kind = 'message'` o `'echo'`). */
   externalMessageId?: string;
+  /** El cliente respondió citando este mensaje (id en la plataforma), p. ej. una foto del bot. */
+  replyTo?: { externalMessageId: string };
   text?: string;
   media?: MediaRef[];
   status?: { externalMessageId: string; state: DeliveryState; errorCode?: string };

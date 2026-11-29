@@ -112,6 +112,34 @@ function CustomerMedia({ m }: { m: Message }) {
   return <p className="muted">[{kind} del cliente]{body ? ` ${body}` : ''}</p>;
 }
 
+/** Mensaje citado por el cliente, como en WhatsApp. Al tocarlo lleva al mensaje original. */
+function Quote({ q }: { q: NonNullable<Message['replyTo']> }) {
+  const who = q.author === 'customer' ? 'Cliente' : q.author === 'bot' ? 'Bot' : q.author === 'agent' ? 'Asesor' : 'Sistema';
+  const kind: Record<string, string> = { image: 'Foto', video: 'Video', audio: 'Nota de voz', document: 'Documento', sticker: 'Sticker', location: 'Ubicación' };
+  const text = q.catalogTitle
+    ? `Catálogo: ${q.catalogTitle}`
+    : q.body === null && q.type === 'text'
+      ? 'Mensaje eliminado'
+      : [kind[q.type], q.body].filter(Boolean).join(' · ') || 'Mensaje';
+  const jump = () => {
+    const el = document.getElementById(`msg-${q.id}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('flash');
+    void el.offsetWidth; // reinicia la animación si se toca dos veces
+    el.classList.add('flash');
+  };
+  return (
+    <button type="button" className={`quote ${q.author}`} onClick={jump} title="Ir al mensaje citado">
+      <span className="quote-text">
+        <b>{who}</b>
+        <span>{text}</span>
+      </span>
+      {q.imageId && <img src={`/api/v1/product-images/${q.imageId}`} alt="" loading="lazy" />}
+    </button>
+  );
+}
+
 function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
   const who =
     m.author === 'customer'
@@ -127,6 +155,7 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
           : 'Sistema';
   return (
     <motion.div
+      id={`msg-${m.id}`}
       className={`msg ${m.direction} ${m.author}`}
       layout="position"
       initial={fresh ? { opacity: 0, y: 14, scale: 0.92 } : false}
@@ -134,6 +163,7 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
       transition={{ type: 'spring', stiffness: 520, damping: 32 }}
     >
       {who && <span className="who">{who}</span>}
+      {m.replyTo && !m.deletedAt && <Quote q={m.replyTo} />}
       {m.deletedAt ? (
         <p className="muted deleted">{m.direction === 'in' ? 'El cliente eliminó este mensaje' : 'Mensaje eliminado'}</p>
       ) : m.type === 'image' && m.imageId ? (

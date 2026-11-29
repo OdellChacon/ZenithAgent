@@ -286,10 +286,13 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
         await c.query(
           `SELECT * FROM (
              SELECT m.id, m.direction, m.author, m.type, m.body, m.attachments, m.created_at, m.seq, su.name AS sent_by,
-                    o.status AS delivery, m.edited_at, m.deleted_at
+                    o.status AS delivery, m.edited_at, m.deleted_at,
+                    q.id AS q_id, q.author AS q_author, q.type AS q_type, q.attachments AS q_attachments,
+                    CASE WHEN q.deleted_at IS NULL THEN q.body END AS q_body
                FROM messages m
                LEFT JOIN users su ON su.id = m.sent_by_user_id
                LEFT JOIN outbound_messages o ON o.message_id = m.id
+               LEFT JOIN messages q ON q.id = m.reply_to_message_id
               WHERE m.conversation_id = $1 ORDER BY m.seq DESC LIMIT 200) recent
            ORDER BY seq`,
           [req.params.id],
@@ -338,6 +341,17 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
         deletedAt: m.deleted_at,
         // 1 = mensaje de seguimiento del bot; 2 = plantilla de seguimiento.
         followup: Array.isArray(m.attachments) ? (m.attachments[0]?.followup ?? null) : null,
+        // Mensaje que citó el cliente al responder (p. ej. una foto del bot).
+        replyTo: m.q_id
+          ? {
+              id: m.q_id,
+              author: m.q_author,
+              type: m.q_type,
+              body: m.q_body,
+              imageId: Array.isArray(m.q_attachments) ? (m.q_attachments[0]?.productImageId ?? null) : null,
+              catalogTitle: Array.isArray(m.q_attachments) && m.q_attachments[0]?.catalogId ? (m.q_attachments[0]?.title ?? null) : null,
+            }
+          : null,
         at: m.created_at,
       })),
     };
@@ -1800,6 +1814,48 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
       await deps.publish(user(req).tenantId, { type: 'conversation.updated', conversationId: updated.conversation_id });
     }
     return v.tags !== undefined ? { ok: true, tags: updated.tags } : { ok: true };
+  });
+
+  /**
+   * Borra los datos de un cliente que lo pidió (página "Borrar mis datos"). Al borrar el contacto
+   * se van en cascada sus canales, conversaciones, mensajes, archivos, derivaciones y
+   * seguimientos. Aparte se borran los eventos de Meta que guardan sus mensajes tal como
+   * llegaron. Solo el dueño o un administrador, y no se puede deshacer.
+   */
+  app.delete<{ Params: { id: string } }>('/api/v1/contacts/:id', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede borrar los datos de un cliente');
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Contacto no encontrado');
+    const deleted = await tenant(req, async (c) => {
+      const identities = await c.query<{ channel: Channel; external_user_id: string; accounts: string[] }>(
+        `SELECT ci.channel, ci.external_user_id,
+                ARRAY(SELECT ca.external_account_id FROM channel_accounts ca WHERE ca.channel = ci.channel) AS accounts
+           FROM contact_identities ci WHERE ci.contact_id = $1`,
+        [req.params.id],
+      );
+      const conversations = await c.query<{ id: string }>('SELECT id FROM conversations WHERE contact_id = $1', [req.params.id]);
+      const { rowCount } = await c.query('DELETE FROM contacts WHERE id = $1', [req.params.id]);
+      if (!rowCount) return null;
+      let events = 0;
+      for (const ident of identities.rows) {
+        // Solo eventos de las cuentas de este negocio. Los de entrega y lectura no traen al
+        // cliente; esos (y cualquier otro) se van con la limpieza de los 30 días.
+        const res = await c.query(
+          `DELETE FROM webhook_events
+            WHERE channel = $1 AND channel_external_account_id = ANY($2::text[])
+              AND (normalized->'from'->>'externalUserId' = $3 OR normalized->'to'->>'externalUserId' = $3
+                   OR normalized->'contact'->>'phone' = $3)`,
+          [ident.channel, ident.accounts, ident.external_user_id],
+        );
+        events += res.rowCount ?? 0;
+      }
+      return { conversations: conversations.rows.map((r) => r.id), events };
+    });
+    if (!deleted) return err(reply, 404, 'not_found', 'Contacto no encontrado');
+    req.log.info({ contactId: req.params.id, userId: u.userId, conversations: deleted.conversations.length, events: deleted.events }, 'datos del cliente borrados');
+    await deps.publish(u.tenantId, { type: 'contact.deleted', contactId: req.params.id });
+    for (const conversationId of deleted.conversations) await deps.publish(u.tenantId, { type: 'conversation.updated', conversationId });
+    return { ok: true };
   });
 
   // ---------------------------------------------------------------- fotos de productos

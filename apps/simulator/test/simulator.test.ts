@@ -35,6 +35,14 @@ describe('simulador: papel de cliente', () => {
     expect(event).toMatchObject({ kind: 'message', channelExternalAccountId: PHONE, text: 'Hola', from: { externalUserId: '584141234567', displayName: 'Ana' } });
   });
 
+  it('el cliente responde citando un mensaje del negocio, como en WhatsApp, Messenger e Instagram', async () => {
+    const { app, sent } = setup();
+    await app.inject({ method: 'POST', url: '/api/send', payload: { from: '584141234567', name: 'Ana', text: '¿Y este?', replyTo: 'wamid.BOT1' } });
+    expect(parseWhatsAppWebhook(JSON.parse(sent[0]!.body))[0]).toMatchObject({ text: '¿Y este?', replyTo: { externalMessageId: 'wamid.BOT1' } });
+    await app.inject({ method: 'POST', url: '/api/send', payload: { from: '24680135791', name: 'Laura', text: '¿Y ese?', replyTo: 'm_BOT1', channel: 'messenger' } });
+    expect(parseMetaMessagingWebhook(JSON.parse(sent[1]!.body))[0]).toMatchObject({ text: '¿Y ese?', replyTo: { externalMessageId: 'm_BOT1' } });
+  });
+
   it('valida lo que escribe el navegador', async () => {
     const { app, gateway } = setup();
     expect((await app.inject({ method: 'POST', url: '/api/send', payload: { from: 'abc', name: 'Ana', text: 'Hola' } })).statusCode).toBe(400);

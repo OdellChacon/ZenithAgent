@@ -68,6 +68,15 @@ export interface Message {
   deletedAt: string | null;
   /** Mensaje de seguimiento automático: 1 = del bot, 2 = plantilla. */
   followup: 1 | 2 | null;
+  /** Mensaje que citó el cliente al responder; body null si se borró. */
+  replyTo: {
+    id: string;
+    author: Message['author'];
+    type: string;
+    body: string | null;
+    imageId: string | null;
+    catalogTitle: string | null;
+  } | null;
   at: string;
 }
 
@@ -308,6 +317,7 @@ export const api = {
     request<{ ok: true; name: string | null; coexistence: boolean; warnings: string[] }>('POST', '/channels/whatsapp/connect', signup),
   contactTags: () => request<TagCatalog>('GET', '/contact-tags'),
   updateContact: (id: string, patch: ContactPatch) => request<{ ok: true; tags?: string[] }>('PATCH', `/contacts/${encodeURIComponent(id)}`, patch),
+  deleteContact: (id: string) => request<{ ok: true }>('DELETE', `/contacts/${encodeURIComponent(id)}`),
   createTag: (tag: { name: string; color?: TagColor; group?: string | null; description?: string | null }) =>
     request<{ ok: true; name: string }>('POST', '/contact-tags', tag),
   updateTag: (name: string, patch: { name?: string; color?: TagColor; group?: string | null; description?: string | null }) =>

@@ -81,6 +81,8 @@ const sendSchema = z.object({
   name: z.string().trim().min(1).max(60),
   text: z.string().trim().min(1).max(4096),
   button: z.boolean().optional(),
+  /** Id del mensaje del negocio que el cliente cita al responder (como "Responder" en WhatsApp). */
+  replyTo: z.string().trim().min(1).max(200).optional(),
   channel: channelSchema,
 });
 
@@ -279,13 +281,16 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     if (!parsed.success) {
       return reply.code(400).send({ error: { code: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Datos inválidos' } });
     }
-    const { from, name, text, button, channel } = parsed.data;
+    const { from, name, text, button, replyTo, channel } = parsed.data;
     const id = channel === 'whatsapp' ? `wamid.SIM${Date.now()}${++seq}` : `m_SIM${Date.now()}${++seq}`;
     inbound.set(id, from);
     if (channel !== 'whatsapp') {
-      return sendCustomerWebhook(reply, from, name, id, button ? { postback: { title: text, payload: text, mid: id } } : { text }, channel);
+      const message = replyTo ? { text, reply_to: { mid: replyTo } } : { text };
+      return sendCustomerWebhook(reply, from, name, id, button ? { postback: { title: text, payload: text, mid: id } } : message, channel);
     }
-    const content = button ? { type: 'button', button: { text, payload: text } } : { type: 'text', text: { body: text } };
+    const content = button
+      ? { type: 'button', button: { text, payload: text } }
+      : { type: 'text', text: { body: text }, ...(replyTo ? { context: { from: deps.phoneNumberId, id: replyTo } } : {}) };
     return sendCustomerWebhook(reply, from, name, id, content);
   });
 

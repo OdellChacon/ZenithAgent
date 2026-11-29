@@ -30,6 +30,7 @@ detalle está en `zc logs worker` y en el panel (mensaje con "No se envió").
 |---|---|---|
 | W1 | Conectar el número desde el panel (WhatsApp → Conectar) | Queda "Activo"; si estaba en la app WhatsApp Business, "También en la app del teléfono" y empieza a importar chats anteriores. |
 | W2 | El cliente escribe "Hola, ¿tienen porcelanato tipo madera?" | El cliente ve "leído" y "escribiendo…", y recibe fotos del catálogo y la respuesta. |
+| W2b | El cliente toca "Responder" sobre una de las fotos (no la última) y pregunta "¿y este en otro tamaño?" | El bot habla de ese producto. En el panel, el mensaje muestra la foto citada; al tocarla, lleva a la foto. |
 | W3 | El cliente manda una foto de un piso | El bot comenta lo que ve y busca algo parecido. |
 | W4 | El cliente manda una nota de voz | El bot responde a lo que dijo; en el panel se ve transcrita y se puede escuchar. |
 | W5 | El cliente manda un video corto y un PDF | El bot comenta el video; del PDF ofrece un asesor. En el panel se abren los dos. |
@@ -57,6 +58,9 @@ detalle está en `zc logs worker` y en el panel (mensaje con "No se envió").
 
 ## 3. Cierre
 
+- Borrar los datos del cliente de prueba desde Contactos → su ficha → "Borrar datos" (con un
+  usuario dueño o administrador). Su conversación desaparece del panel; si vuelve a escribir,
+  empieza de cero.
 - Revisar en el panel que no queden mensajes con "No se envió" sin explicación.
 - `zc logs worker --since 3h | grep -i error`: anotar cualquier error.
 - Revisar el consumo del día en Meta (mensajes de plantilla) y en Google AI Studio (trámite D2).
