@@ -70,6 +70,8 @@ const messageSchema = z
       .optional(),
     edit: editSchema.optional(),
     revoke: revokeSchema.optional(),
+    // Reacción a un mensaje. Sin emoji: el cliente la quitó.
+    reaction: z.object({ message_id: z.string().min(1), emoji: z.string().optional() }).passthrough().optional(),
     // Respuesta citando un mensaje (id del citado). También llega en reenvíos, sin id.
     context: z.object({ id: z.string().optional(), from: z.string().optional() }).passthrough().optional(),
   })
@@ -205,6 +207,32 @@ const stateSyncValueSchema = z
   })
   .passthrough();
 
+/** Cambio de estado de una plantilla (campo `message_template_status_update`). Viene por WABA. */
+const templateStatusSchema = z
+  .object({
+    event: z.string().min(1),
+    message_template_id: z.union([z.number(), z.string()]).optional(),
+    message_template_name: z.string().min(1),
+    message_template_language: z.string().min(1),
+    reason: z.string().nullable().optional(),
+    message_template_category: z.string().optional(),
+  })
+  .passthrough();
+
+/**
+ * Límite de conversaciones por día del número (campo `phone_number_quality_update`). Viene por
+ * WABA y trae el número visible. `current_limit` deja de existir en 2026: se prefiere
+ * `max_daily_conversations_per_business`.
+ */
+const qualityUpdateSchema = z
+  .object({
+    display_phone_number: z.string().optional(),
+    event: z.string().min(1),
+    current_limit: z.string().optional(),
+    max_daily_conversations_per_business: z.string().optional(),
+  })
+  .passthrough();
+
 const DISCONNECT_EVENTS = ['PARTNER_REMOVED', 'ACCOUNT_OFFBOARDED', 'ACCOUNT_DELETED'];
 const RECONNECT_EVENTS = ['ACCOUNT_RECONNECTED', 'PARTNER_ADDED'];
 
@@ -247,6 +275,11 @@ function toMessageEvent(msg: WaMessage, phoneNumberId: string, displayName: stri
   };
 
   if (msg.type === 'text' && msg.text) return { ...base, text: msg.text.body };
+
+  if (msg.type === 'reaction' && msg.reaction) {
+    const { replyTo: _, ...rest } = base;
+    return { ...rest, kind: 'reaction', reaction: { externalMessageId: msg.reaction.message_id, emoji: msg.reaction.emoji?.trim().slice(0, 16) || null } };
+  }
 
   const edit = toEdit(msg, `msg:${msg.id}`, false);
   if (edit) return { ...base, ...edit };
@@ -485,6 +518,45 @@ export function parseWhatsAppWebhook(body: unknown): ParsedEvent[] {
         const value = accountValueSchema.safeParse(change.value);
         const event = value.success ? toAccountEvent(entry.id, entry.time, value.data) : null;
         if (event) events.push(event);
+        continue;
+      }
+      if (change.field === 'message_template_status_update') {
+        const value = templateStatusSchema.safeParse(change.value);
+        if (!value.success) continue;
+        const t = value.data;
+        const occurredAt = entry.time ? new Date(entry.time * 1000).toISOString() : new Date().toISOString();
+        events.push({
+          channel: 'whatsapp',
+          channelExternalAccountId: entry.id,
+          externalEventId: `template:${entry.id}:${t.message_template_id ?? t.message_template_name}:${t.message_template_language}:${t.event}:${entry.time ?? occurredAt}`,
+          kind: 'template',
+          occurredAt,
+          template: {
+            name: t.message_template_name.slice(0, 512),
+            language: t.message_template_language.slice(0, 20),
+            event: t.event.slice(0, 40),
+            ...(t.reason ? { reason: t.reason.slice(0, 200) } : {}),
+            ...(t.message_template_category ? { category: t.message_template_category.slice(0, 40) } : {}),
+          },
+        });
+        continue;
+      }
+      if (change.field === 'phone_number_quality_update') {
+        const value = qualityUpdateSchema.safeParse(change.value);
+        if (!value.success) continue;
+        const q = value.data;
+        const limit = q.max_daily_conversations_per_business ?? q.current_limit;
+        if (!limit) continue;
+        const occurredAt = entry.time ? new Date(entry.time * 1000).toISOString() : new Date().toISOString();
+        const phone = digits(q.display_phone_number);
+        events.push({
+          channel: 'whatsapp',
+          channelExternalAccountId: entry.id,
+          externalEventId: `limit:${entry.id}:${phone}:${q.event}:${limit}:${entry.time ?? occurredAt}`,
+          kind: 'account',
+          occurredAt,
+          account: { type: 'limit', scope: 'waba', event: q.event, limit: limit.slice(0, 40), ...(phone ? { displayPhone: phone } : {}) },
+        });
         continue;
       }
       if (change.field !== 'messages') continue;

@@ -404,6 +404,39 @@ describe.skipIf(!hasDb)('API del panel', () => {
     expect((await get('/api/v1/contact-tags', ajeno.cookie)).json().items).toEqual([]);
   });
 
+  it('el estado de los canales trae la calidad, el límite y las plantillas con problemas, solo de su negocio', async () => {
+    await owner.query(`UPDATE channel_accounts SET quality_rating = 'YELLOW', quality_checked_at = now(), messaging_limit = 'TIER_2K' WHERE id = $1`, [t.channelAccountId]);
+    await owner.query(
+      `INSERT INTO whatsapp_template_status (tenant_id, waba_id, name, language, event, reason, updated_at) VALUES
+         ($1, 'W1', 'seguimiento_consulta', 'es', 'APPROVED', 'NONE', now() - interval '2 days'),
+         ($1, 'W1', 'promo_julio', 'es', 'REJECTED', 'PROMOTIONAL', now())`,
+      [t.tenantId],
+    );
+    const { cookie } = await login(users.ana.email);
+    const body = (await app.inject({ method: 'GET', url: '/api/v1/channels', headers: headers(cookie) })).json();
+    expect(body.items.find((i: { id: string }) => i.id === t.channelAccountId)).toMatchObject({
+      quality: { rating: 'YELLOW', label: 'Media' },
+      messagingLimit: { limit: 'TIER_2K', label: 'hasta 2.000 conversaciones nuevas por día' },
+    });
+    expect(body.templates).toEqual([
+      expect.objectContaining({
+        name: 'promo_julio',
+        event: 'REJECTED',
+        label: 'Rechazada',
+        sentence: 'WhatsApp no lo aprobó',
+        reason: 'WhatsApp lo consideró publicidad',
+        problem: true,
+        blocking: true,
+        followup: false,
+      }),
+      expect.objectContaining({ name: 'seguimiento_consulta', event: 'APPROVED', reason: null, problem: false, blocking: false }),
+    ]);
+    const ajeno = await login(users.ajeno.email);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/channels', headers: headers(ajeno.cookie) })).json().templates).toEqual([]);
+    await owner.query('DELETE FROM whatsapp_template_status WHERE tenant_id = $1', [t.tenantId]);
+    await owner.query('UPDATE channel_accounts SET quality_rating = NULL, messaging_limit = NULL WHERE id = $1', [t.channelAccountId]);
+  });
+
   it('muestra el mensaje que citó el cliente al responder', async () => {
     const convId = await seedConversation(t.tenantId, t.channelAccountId, { name: 'Cliente Cita' });
     const photo = (
@@ -603,7 +636,7 @@ describe.skipIf(!hasDb)('API del panel', () => {
     try {
       const down = (await get(cookie)).json().items.find((i: { id: string }) => i.id === t.channelAccountId);
       expect(down).toMatchObject({
-        disconnected: { reason: 'PRIMARY_INACTIVITY', label: 'El teléfono principal pasó unos 14 días sin abrir WhatsApp Business.' },
+        disconnected: { reason: 'PRIMARY_INACTIVITY', label: 'El teléfono del negocio pasó unos 14 días sin abrir WhatsApp Business.' },
         history: { status: 'importing', progress: 40 },
       });
       const ajeno = await login(users.ajeno.email);
@@ -653,7 +686,7 @@ describe.skipIf(!hasDb)('API del panel', () => {
       expect(res.json()).toMatchObject({ ok: true, name: 'Inversiones Prueba · +58 414-0000001', coexistence: true, warnings: [] });
       expect(graphCalls).toEqual([
         'GET /v27.0/oauth/access_token?client_id=APP-1&client_secret=SECRETO&code=codigo-bueno',
-        `GET /v27.0/${id}?fields=display_phone_number%2Cverified_name%2Cis_on_biz_app%2Cplatform_type`,
+        `GET /v27.0/${id}?fields=display_phone_number%2Cverified_name%2Cis_on_biz_app%2Cplatform_type%2Cquality_rating`,
         'POST /v27.0/777/subscribed_apps',
         `POST /v27.0/${id}/smb_app_data {"messaging_product":"whatsapp","sync_type":"smb_app_state_sync"}`,
         `POST /v27.0/${id}/smb_app_data {"messaging_product":"whatsapp","sync_type":"history"}`,

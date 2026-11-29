@@ -11,6 +11,7 @@ import {
   TenantSettingsError,
   pendingCustomerImages,
   describeQuote,
+  PHOTO_SENT_PREFIX,
   completeListing,
   coreName,
   wasNamed,
@@ -232,6 +233,19 @@ describe('toModelMessages', () => {
     expect(describeQuote({ direction: 'out', author: 'bot', type: 'text', body: null })).toContain('ya no está');
     expect(describeQuote({ direction: 'in', author: 'customer', type: 'image', body: null })).toContain('una foto que él mismo mandó');
     expect(describeQuote({ direction: 'out', author: 'bot', type: 'text', body: 'x'.repeat(500) }).length).toBeLessThan(380);
+  });
+
+  it('le dice al modelo a qué foto reaccionó el cliente, dentro de la marca de la foto', () => {
+    const out = toModelMessages([
+      { direction: 'in', author: 'customer', type: 'text', body: 'Busco porcelanato' },
+      { direction: 'out', author: 'bot', type: 'image', body: 'Roble 60x60', customerReaction: '❤️' },
+      { direction: 'out', author: 'bot', type: 'image', body: 'Nogal 20x120' },
+      { direction: 'in', author: 'customer', type: 'text', body: '¿Cuánto cuesta?' },
+    ]);
+    expect(out[1]).toEqual({
+      role: 'assistant',
+      content: `${PHOTO_SENT_PREFIX}Roble 60x60 — el cliente reaccionó con ❤️]\n\n${PHOTO_SENT_PREFIX}Nogal 20x120]`,
+    });
   });
 
   it('nunca termina en un mensaje del negocio', () => {

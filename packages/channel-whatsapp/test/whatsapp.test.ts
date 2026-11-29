@@ -205,6 +205,16 @@ describe('ubicaciones, contactos y notas de voz del cliente', () => {
     expect(msg({ type: 'text', text: { body: 'Hola' } })).not.toHaveProperty('replyTo');
   });
 
+  it('traduce las reacciones del cliente; sin emoji es que la quitó', () => {
+    expect(msg({ type: 'reaction', reaction: { message_id: 'wamid.FOTO1', emoji: '❤️' } })).toMatchObject({
+      kind: 'reaction',
+      externalEventId: 'msg:wamid.X1',
+      from: { externalUserId: '584141112233' },
+      reaction: { externalMessageId: 'wamid.FOTO1', emoji: '❤️' },
+    });
+    expect(msg({ type: 'reaction', reaction: { message_id: 'wamid.FOTO1' } }).reaction).toEqual({ externalMessageId: 'wamid.FOTO1', emoji: null });
+  });
+
   it('traduce una nota de voz como audio para transcribir', () => {
     expect(msg({ type: 'audio', audio: { id: 'media-voz-1', mime_type: 'audio/ogg; codecs=opus', voice: true } })).toMatchObject({
       kind: 'message',
@@ -318,6 +328,59 @@ describe('historial y avisos de conexión (coexistencia)', () => {
     });
     expect(parseWhatsAppWebhook(accountUpdateWebhook({ event: 'ACCOUNT_RECONNECTED' }))[0]!.account!.type).toBe('reconnected');
     expect(parseWhatsAppWebhook(accountUpdateWebhook({ event: 'VOLUME_BASED_PRICING_TIER_UPDATE' }))).toEqual([]);
+  });
+
+  it('traduce el cambio de estado de una plantilla (por WABA)', () => {
+    const [e] = parseWhatsAppWebhook(
+      accountUpdateWebhook(
+        {
+          event: 'PAUSED',
+          message_template_id: 1689556908129832,
+          message_template_name: 'seguimiento_consulta',
+          message_template_language: 'es',
+          reason: 'NONE',
+          message_template_category: 'UTILITY',
+          other_info: { title: 'FIRST_PAUSE', description: 'Pausada por calidad' },
+        },
+        '102290129340398',
+        1751247548,
+        'message_template_status_update',
+      ),
+    );
+    expect(e).toEqual({
+      channel: 'whatsapp',
+      channelExternalAccountId: '102290129340398',
+      externalEventId: 'template:102290129340398:1689556908129832:es:PAUSED:1751247548',
+      kind: 'template',
+      occurredAt: new Date(1751247548 * 1000).toISOString(),
+      template: { name: 'seguimiento_consulta', language: 'es', event: 'PAUSED', reason: 'NONE', category: 'UTILITY' },
+    });
+    // Programada para borrarse: reason llega null.
+    const [deleted] = parseWhatsAppWebhook(
+      accountUpdateWebhook({ event: 'PENDING_DELETION', message_template_name: 'x', message_template_language: 'es', reason: null }, 'W', 1, 'message_template_status_update'),
+    );
+    expect(deleted!.template).toEqual({ name: 'x', language: 'es', event: 'PENDING_DELETION' });
+  });
+
+  it('traduce el cambio de límite de conversaciones del número; prefiere el campo nuevo', () => {
+    const [e] = parseWhatsAppWebhook(
+      accountUpdateWebhook(
+        { display_phone_number: '+58 414-7110965', event: 'THROUGHPUT_UPGRADE', current_limit: 'TIER_2K', max_daily_conversations_per_business: 'TIER_10K' },
+        '102290129340398',
+        1748454394,
+        'phone_number_quality_update',
+      ),
+    );
+    expect(e).toMatchObject({
+      kind: 'account',
+      channelExternalAccountId: '102290129340398',
+      account: { type: 'limit', scope: 'waba', event: 'THROUGHPUT_UPGRADE', limit: 'TIER_10K', displayPhone: '584147110965' },
+    });
+    expect(
+      parseWhatsAppWebhook(accountUpdateWebhook({ display_phone_number: '15550783881', event: 'ONBOARDING', current_limit: 'TIER_250' }, 'W', 1, 'phone_number_quality_update'))[0]!.account,
+    ).toMatchObject({ type: 'limit', limit: 'TIER_250' });
+    // Sin límite no hay nada que guardar.
+    expect(parseWhatsAppWebhook(accountUpdateWebhook({ event: 'ONBOARDING' }, 'W', 1, 'phone_number_quality_update'))).toEqual([]);
   });
 });
 

@@ -121,6 +121,39 @@ describe.skipIf(!hasDb)('worker de entrada', () => {
     expect((await owner.query('SELECT reply_to_message_id FROM messages WHERE id = $1', [s.messageId])).rows[0].reply_to_message_id).toBeNull();
   });
 
+  it('guarda la reacción del cliente en el mensaje, sin despertar al bot; otro cliente no puede reaccionar ahí', async () => {
+    const [first] = await ingest(webhook({ from: '584140000071', timestamp: nowTs() }));
+    const o = await processInboundEvent(app, first!);
+    if (o.result !== 'message') throw new Error('se esperaba un mensaje');
+    const wamid = `wamid.FOTOR${Date.now()}`;
+    const photo = (
+      await owner.query<{ id: string }>(
+        `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, external_message_id) VALUES ($1, $2, 'out', 'bot', 'image', 'Roble', $3) RETURNING id`,
+        [t.tenantId, o.conversationId, wamid],
+      )
+    ).rows[0]!.id;
+    const react = (from: string, emoji?: string, ts = nowTs()) => {
+      const payload = webhook({ from, timestamp: ts });
+      const value = payload.entry[0]!.changes[0]!.value as { messages: Record<string, unknown>[] };
+      value.messages[0] = { ...value.messages[0], type: 'reaction', reaction: { message_id: wamid, ...(emoji ? { emoji } : {}) } };
+      delete value.messages[0]!.text;
+      return payload;
+    };
+    const reaction = async () => (await owner.query('SELECT customer_reaction FROM messages WHERE id = $1', [photo])).rows[0].customer_reaction;
+
+    const [love] = await ingest(react('584140000071', '❤️'));
+    expect(await processInboundEvent(app, love!)).toEqual({ result: 'edited', tenantId: t.tenantId, conversationId: o.conversationId });
+    expect(await reaction()).toBe('❤️');
+
+    const [stranger] = await ingest(react('584140000072', '😡'));
+    expect(await processInboundEvent(app, stranger!)).toEqual({ result: 'ignored', reason: 'reacción a un mensaje que no está guardado' });
+    expect(await reaction()).toBe('❤️');
+
+    const [off] = await ingest(react('584140000071', undefined, String(Number(nowTs()) + 5)));
+    await processInboundEvent(app, off!);
+    expect(await reaction()).toBeNull();
+  });
+
   it('borra los eventos de Meta ya terminados de más de 30 días y deja los recientes y los pendientes', async () => {
     const ids = await ingest(webhook({ from: '584140000061', timestamp: nowTs() }));
     const [oldDone, oldPending, recent] = [...ids, ...(await ingest(webhook({ from: '584140000062', timestamp: nowTs() }))), ...(await ingest(webhook({ from: '584140000063', timestamp: nowTs() })))];
@@ -469,6 +502,47 @@ describe.skipIf(!hasDb)('worker de entrada', () => {
       const [unknown] = await ingest(accountUpdateWebhook({ event: 'ACCOUNT_OFFBOARDED' }, `${wabaId}X`, time));
       expect(await processInboundEvent(app, unknown!)).toEqual({ result: 'ignored', reason: 'unknown_waba' });
       await owner.query('DELETE FROM webhook_events WHERE channel_external_account_id = $1', [`${wabaId}X`]);
+    });
+
+    it('guarda el estado que avisa Meta de cada plantilla; un aviso viejo no pisa uno nuevo', async () => {
+      const time = Math.floor(Date.now() / 1000) - 600;
+      const status = (event: string, at: number, reason = 'NONE') =>
+        accountUpdateWebhook(
+          { event, message_template_id: 77, message_template_name: 'seguimiento_consulta', message_template_language: 'es', reason, message_template_category: 'UTILITY' },
+          wabaId,
+          at,
+          'message_template_status_update',
+        );
+      const stored = async () =>
+        (await owner.query('SELECT event, reason, category FROM whatsapp_template_status WHERE tenant_id = $1 AND waba_id = $2', [t.tenantId, wabaId])).rows;
+
+      const [paused] = await ingest(status('PAUSED', time));
+      expect(await processInboundEvent(app, paused!)).toEqual({
+        result: 'template',
+        tenantIds: [t.tenantId],
+        template: { name: 'seguimiento_consulta', language: 'es', event: 'PAUSED', reason: 'NONE', category: 'UTILITY' },
+      });
+      expect(await stored()).toEqual([{ event: 'PAUSED', reason: 'NONE', category: 'UTILITY' }]);
+
+      const [old] = await ingest(status('APPROVED', time - 3600));
+      expect(await processInboundEvent(app, old!)).toMatchObject({ result: 'template', tenantIds: [] });
+      expect((await stored())[0].event).toBe('PAUSED');
+
+      const [back] = await ingest(status('REINSTATED', time + 60));
+      await processInboundEvent(app, back!);
+      expect((await stored())[0].event).toBe('REINSTATED');
+    });
+
+    it('guarda el límite de conversaciones por día que avisa Meta para el número', async () => {
+      const time = Math.floor(Date.now() / 1000) - 600;
+      const limit = (tier: string, at: number) =>
+        accountUpdateWebhook({ display_phone_number: '15550783881', event: 'THROUGHPUT_UPGRADE', max_daily_conversations_per_business: tier }, wabaId, at, 'phone_number_quality_update');
+      const [up] = await ingest(limit('TIER_10K', time));
+      expect(await processInboundEvent(app, up!)).toMatchObject({ result: 'account', notice: { type: 'limit', limit: 'TIER_10K' } });
+      expect((await account()).messaging_limit).toBe('TIER_10K');
+      const [old] = await ingest(limit('TIER_250', time - 3600));
+      await processInboundEvent(app, old!);
+      expect((await account()).messaging_limit).toBe('TIER_10K');
     });
   });
 

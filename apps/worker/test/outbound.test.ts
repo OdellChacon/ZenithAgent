@@ -5,6 +5,7 @@ import { encryptCredentials } from '@zenith/core';
 import type { Pool } from '@zenith/db';
 import { processOutboundMessage } from '../src/outbound.js';
 import { checkChannelTokens, notifyCredentials } from '../src/channel-health.js';
+import { notifyQualityDrop, notifyTemplateProblem } from '../src/notify.js';
 import { hasDb, seedTenant, setupDb } from '../../../packages/db/test/helpers.js';
 
 const masterKey = randomBytes(32);
@@ -251,6 +252,50 @@ describe.skipIf(!hasDb)('envíos por canal, archivos del asesor y token de Meta'
       const ok = graph(() => ({ body: { display_phone_number: '58', name: 'Página' } }));
       expect(tenantFindings(await checkChannelTokens(health(ok.fetchFn)))).toEqual([{ tenantId: t.tenantId, channelAccountId: t.channelAccountId, state: 'recovered' }]);
       expect((await owner.query('SELECT credentials_invalid_at FROM channel_accounts WHERE id = $1', [t.channelAccountId])).rows[0].credentials_invalid_at).toBeNull();
+    });
+
+    it('guarda la calidad del número y avisa solo cuando baja a media o baja, o cuando se recupera', async () => {
+      const check = async (rating: string) => {
+        await owner.query('UPDATE channel_accounts SET credentials_checked_at = NULL WHERE tenant_id = $1', [t.tenantId]);
+        const g = graph((url) => ({ body: url.includes(t.phoneNumberId) ? { display_phone_number: '58', quality_rating: rating } : { name: 'Página' } }));
+        const found = tenantFindings(await checkChannelTokens(health(g.fetchFn))).filter((f) => f.channelAccountId === t.channelAccountId);
+        expect(g.calls.find((c) => c.url.includes(t.phoneNumberId))!.url).toContain('quality_rating');
+        return found;
+      };
+      const quality = async () => (await owner.query('SELECT quality_rating FROM channel_accounts WHERE id = $1', [t.channelAccountId])).rows[0].quality_rating;
+
+      expect(await check('GREEN')).toEqual([]);
+      expect(await quality()).toBe('GREEN');
+      expect(await check('YELLOW')).toEqual([{ tenantId: t.tenantId, channelAccountId: t.channelAccountId, state: 'quality_low', quality: 'YELLOW' }]);
+      expect(await check('YELLOW')).toEqual([]); // sin cambios, sin aviso
+      expect(await check('RED')).toEqual([{ tenantId: t.tenantId, channelAccountId: t.channelAccountId, state: 'quality_low', quality: 'RED' }]);
+      expect(await check('YELLOW')).toEqual([]); // mejora parcial: no hace falta avisar
+      expect(await check('GREEN')).toEqual([{ tenantId: t.tenantId, channelAccountId: t.channelAccountId, state: 'quality_ok' }]);
+      expect(await quality()).toBe('GREEN');
+
+      const sent: { subject: string; text: string }[] = [];
+      const user = (await owner.query<{ id: string }>(`INSERT INTO users (email, name, password_hash) VALUES ($1, 'Ana', 'x') RETURNING id`, [`ana-${randomUUID()}@prueba.test`])).rows[0]!.id;
+      await owner.query(`INSERT INTO memberships (user_id, tenant_id, role, notify_email) VALUES ($1, $2, 'owner', true)`, [user, t.tenantId]);
+      const deps = { pool: app, mailer: { send: async (m: { subject: string; text: string }) => void sent.push(m) }, panelUrl: 'http://panel.test' };
+      expect(await notifyQualityDrop(deps, t.tenantId, t.channelAccountId, 'RED')).toMatchObject({ result: 'sent' });
+      expect(sent[0]!.subject).toContain('WhatsApp bajó la calidad');
+      expect(sent[0]!.text).toContain('marcó como baja');
+      expect(sent[0]!.text).toContain('Qué hacer:');
+      expect(sent[0]!.text).toContain('http://panel.test/whatsapp');
+      expect(
+        await notifyTemplateProblem(deps, t.tenantId, { name: 'promo_julio', language: 'es', event: 'REJECTED', reason: 'PROMOTIONAL' }),
+      ).toMatchObject({ result: 'sent' });
+      expect(sent[1]!.subject).toContain('Se detuvo el mensaje predefinido «promo_julio»');
+      expect(sent[1]!.text).toContain('WhatsApp no lo aprobó. Motivo que dio WhatsApp: WhatsApp lo consideró publicidad.');
+      expect(sent[1]!.text).toContain('Qué hacer:');
+      // La plantilla del seguimiento automático se nombra así, sin el nombre interno en el asunto.
+      const followupName = (await owner.query<{ name: string }>(`SELECT settings->'followups'->'template'->>'name' AS name FROM tenants WHERE id = $1`, [t.tenantId])).rows[0]!.name;
+      if (followupName) {
+        await notifyTemplateProblem(deps, t.tenantId, { name: followupName, language: 'es', event: 'PAUSED' });
+        expect(sent[2]!.subject).toContain('Se detuvo el mensaje de seguimiento automático');
+        expect(sent[2]!.text).toContain('El bot sigue contestando normalmente');
+      }
+      await owner.query('DELETE FROM memberships WHERE user_id = $1', [user]);
     });
 
     it('avisa una semana antes de que venza un token de 60 días, como mucho un correo por día', async () => {

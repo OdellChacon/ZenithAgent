@@ -115,7 +115,15 @@ export interface PhoneInfo {
   /** El número sigue en la app WhatsApp Business (coexistencia). */
   isOnBizApp: boolean;
   platformType: string | null;
+  /**
+   * Calidad del número según Meta: GREEN (alta), YELLOW (media), RED (baja), NA (aún sin
+   * calcular, números nuevos). Con calidad baja Meta puede limitar los mensajes del número.
+   */
+  qualityRating: QualityRating | null;
 }
+
+export const QUALITY_RATINGS = ['GREEN', 'YELLOW', 'RED', 'NA'] as const;
+export type QualityRating = (typeof QUALITY_RATINGS)[number];
 
 /** Datos del número; también confirma que el token tiene acceso a él. */
 export async function getPhoneInfo(config: GraphConfig, token: string, phoneNumberId: string): Promise<PhoneInfo> {
@@ -123,15 +131,17 @@ export async function getPhoneInfo(config: GraphConfig, token: string, phoneNumb
   const data = await call(
     config,
     'phone',
-    graphUrl(config, encodeURIComponent(phoneNumberId), { fields: 'display_phone_number,verified_name,is_on_biz_app,platform_type' }),
+    graphUrl(config, encodeURIComponent(phoneNumberId), { fields: 'display_phone_number,verified_name,is_on_biz_app,platform_type,quality_rating' }),
     { method: 'GET', token },
   );
   const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+  const quality = str(data.quality_rating)?.toUpperCase();
   return {
     displayPhoneNumber: str(data.display_phone_number),
     verifiedName: str(data.verified_name),
     isOnBizApp: data.is_on_biz_app === true,
     platformType: str(data.platform_type),
+    qualityRating: quality && (QUALITY_RATINGS as readonly string[]).includes(quality) ? (quality as QualityRating) : null,
   };
 }
 

@@ -1,4 +1,4 @@
-import { outboundIdempotencyKey, windowState, type Channel } from '@zenith/core';
+import { outboundIdempotencyKey, TEMPLATE_BLOCKING_EVENTS, windowState, type Channel } from '@zenith/core';
 import { withTenant, type Pool, type PoolClient } from '@zenith/db';
 import {
   buildSystemPrompt,
@@ -201,6 +201,18 @@ async function runTenant(deps: FollowupDeps, tenantId: string, run: FollowupRun,
     return rows;
   });
 
+  // Si Meta pausó, rechazó o desactivó la plantilla, el segundo paso espera (mandarla fallaría).
+  const templateBlocked = cfg.template
+    ? await withTenant(deps.pool, tenantId, async (c) =>
+        (
+          await c.query<{ event: string }>(
+            `SELECT event FROM whatsapp_template_status WHERE name = $1 AND language = $2 ORDER BY updated_at DESC LIMIT 1`,
+            [cfg.template!.name, cfg.template!.language],
+          )
+        ).rows[0],
+      ).then((r) => (r ? TEMPLATE_BLOCKING_EVENTS.has(r.event) : false))
+    : false;
+
   for (const cand of candidates) {
     if (!cand.recipient) continue;
     const firstPending = cand.f1_status === null || cand.f1_status === 'failed';
@@ -223,7 +235,7 @@ async function runTenant(deps: FollowupDeps, tenantId: string, run: FollowupRun,
       tally(run, outcome, tenantId, cand.conversation_id, 1);
     } else {
       const template = cfg.template;
-      if (!template || cand.channel !== 'whatsapp') continue;
+      if (!template || cand.channel !== 'whatsapp' || templateBlocked) continue;
       if (now.getTime() - new Date(cand.last_inbound_at).getTime() < template.afterMinutes * 60_000) continue;
       if (cand.f1_status === 'sent' && cand.f1_updated_at && now.getTime() - new Date(cand.f1_updated_at).getTime() < MIN_GAP_BETWEEN_STEPS_MS) {
         continue;

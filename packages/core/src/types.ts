@@ -7,7 +7,7 @@ export type Channel = (typeof CHANNELS)[number];
  * history: chats anteriores que Meta manda una sola vez al conectar un número que ya usaba
  * la app (coexistencia). account: aviso sobre la conexión del número (desconexión, etc.).
  */
-export type EventKind = 'message' | 'echo' | 'history' | 'account' | 'contact' | 'status' | 'edit' | 'unsupported';
+export type EventKind = 'message' | 'echo' | 'history' | 'account' | 'contact' | 'status' | 'edit' | 'reaction' | 'template' | 'unsupported';
 
 /** Un mensaje del historial importado. `fromBusiness`: lo mandó el negocio, no el cliente. */
 export interface HistoryMessage {
@@ -29,11 +29,16 @@ export interface HistoryMessage {
  * de WhatsApp Business (WABA), que puede tener varios números.
  */
 export interface AccountNotice {
-  type: 'disconnected' | 'reconnected' | 'history_declined';
+  /** limit: Meta cambió el límite de conversaciones por día del número (`limit`). */
+  type: 'disconnected' | 'reconnected' | 'history_declined' | 'limit';
   scope: 'phone' | 'waba';
   /** Evento original de Meta (PARTNER_REMOVED, ACCOUNT_OFFBOARDED…). */
   event?: string;
   reason?: string;
+  /** `type = 'limit'`: TIER_250, TIER_2K, TIER_10K, TIER_100K, TIER_UNLIMITED… */
+  limit?: string;
+  /** `type = 'limit'`: número al que se refiere (dígitos), porque el aviso viene por WABA. */
+  displayPhone?: string;
 }
 
 export type MediaType = 'image' | 'audio' | 'video' | 'document' | 'sticker';
@@ -93,6 +98,16 @@ export interface ParsedEvent {
    * negocio desde la app (coexistencia); si no, el cliente. `text` es el texto nuevo.
    */
   edit?: { originalExternalMessageId: string; action: 'edit' | 'revoke'; byBusiness: boolean; text?: string };
+  /**
+   * `kind = 'reaction'`: el cliente reaccionó a un mensaje (👍 a una foto). `emoji` null: quitó
+   * la reacción. No despierta al bot: queda en el mensaje para el panel y el historial.
+   */
+  reaction?: { externalMessageId: string; emoji: string | null };
+  /**
+   * `kind = 'template'`: Meta cambió el estado de una plantilla (aprobada, pausada, rechazada…).
+   * `channelExternalAccountId` es la WABA.
+   */
+  template?: { name: string; language: string; event: string; reason?: string; category?: string };
   /** Tipo original cuando `kind = 'unsupported'` (ej. "location", "reaction"). */
   unsupportedType?: string;
 }

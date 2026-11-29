@@ -106,6 +106,14 @@
   .line.in:hover .reply-btn, .reply-btn:focus-visible { opacity: .85; }
   @media (hover: none) { .reply-btn { opacity: .6; } }
   .line.in.has-quick .reply-btn { align-self: flex-start; }
+  .react-btn { font-size: 16px; line-height: 1; }
+  .my-reaction { position: absolute; bottom: -12px; left: 8px; padding: 1px 5px; border-radius: 999px; font-size: 13px; line-height: 1.4;
+                 background: var(--in-bg); box-shadow: 0 1px 2px rgba(0,0,0,.25); }
+  .line.in:has(.my-reaction) { margin-bottom: 12px; }
+  .react-picker { position: absolute; z-index: 5; left: 34px; top: -40px; display: flex; gap: 2px; padding: 4px 6px; border-radius: 999px;
+                  background: var(--in-bg); box-shadow: 0 2px 10px rgba(0,0,0,.25); }
+  .react-picker button { border: 0; background: none; font-size: 20px; line-height: 1; padding: 4px; border-radius: 50%; cursor: pointer; }
+  .react-picker button:hover, .react-picker button.on { background: rgba(127,127,127,.22); }
   .sim-quote { display: flex; gap: 6px; margin: -1px -2px 4px; padding: 5px 8px; border-radius: 7px; border-left: 4px solid #06cf9c;
                background: rgba(0,0,0,.06); font-size: 12.5px; line-height: 1.3; white-space: normal; }
   .sim-quote > span { display: grid; min-width: 0; }
@@ -590,10 +598,15 @@
     }
 
     chat.innerHTML = html;
-    // Botón "Responder" junto a cada mensaje del negocio.
+    // Botones "Responder" y "Reaccionar" junto a cada mensaje del negocio, y la reacción puesta.
     chat.querySelectorAll('.line.in[data-id]').forEach((line) => {
-      line.insertAdjacentHTML('beforeend', `<button type="button" class="reply-btn" data-reply="${escape(line.dataset.id)}" title="Responder" aria-label="Responder a este mensaje">`
-        + '<svg viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z" fill="currentColor"/></svg></button>');
+      const id = line.dataset.id;
+      line.insertAdjacentHTML('beforeend', `<button type="button" class="reply-btn" data-reply="${escape(id)}" title="Responder" aria-label="Responder a este mensaje">`
+        + '<svg viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z" fill="currentColor"/></svg></button>'
+        + `<button type="button" class="reply-btn react-btn" data-react-open="${escape(id)}" title="Reaccionar" aria-label="Reaccionar a este mensaje">☺</button>`);
+      const m = state.messages.find((x) => x.id === id);
+      const bubble = line.querySelector('.bubble');
+      if (m && m.myReaction && bubble) bubble.insertAdjacentHTML('beforeend', `<span class="my-reaction">${escape(m.myReaction)}</span>`);
     });
     chat.scrollTop = chat.scrollHeight;
   }
@@ -620,6 +633,40 @@
     renderReplyBar();
     $('input').focus();
   });
+  // Reacciones: un toque abre la fila de emojis; tocar el mismo emoji otra vez la quita.
+  const REACTIONS = ['👍', '❤️', '😂', '😮', '🙏'];
+  function closePicker() { const p = document.getElementById('react-picker'); if (p) p.remove(); }
+  $('chat').addEventListener('click', (e) => {
+    const open = e.target.closest && e.target.closest('[data-react-open]');
+    const pick = e.target.closest && e.target.closest('[data-react]');
+    if (pick) {
+      const m = state.messages.find((x) => x.id === pick.dataset.for);
+      closePicker();
+      if (!m) return;
+      const emoji = m.myReaction === pick.dataset.react ? null : pick.dataset.react;
+      m.myReaction = emoji; save(); renderChat();
+      void fetch('/api/react', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', messageId: m.id, channel: channel(), ...(emoji ? { emoji } : {}) }),
+      }).then(async (res) => {
+        if (res.ok) return;
+        const body = await res.json().catch(() => ({}));
+        state.messages.push({ kind: 'system', text: (body.error && body.error.message) || 'No se pudo enviar la reacción', at: new Date().toISOString() });
+        save(); renderChat();
+      });
+      return;
+    }
+    if (!open) { closePicker(); return; }
+    closePicker();
+    const m = state.messages.find((x) => x.id === open.dataset.reactOpen);
+    const picker = document.createElement('div');
+    picker.id = 'react-picker';
+    picker.className = 'react-picker';
+    picker.setAttribute('role', 'menu');
+    picker.innerHTML = REACTIONS.map((r) => `<button type="button" role="menuitem" data-react="${r}" data-for="${escape(open.dataset.reactOpen)}"${m && m.myReaction === r ? ' class="on" title="Quitar la reacción"' : ''}>${r}</button>`).join('');
+    open.closest('.line').appendChild(picker);
+  });
+
   $('reply-bar').addEventListener('click', (e) => {
     if (e.target.closest && e.target.closest('[data-cancel-reply]')) { replying = null; renderReplyBar(); }
   });

@@ -68,6 +68,8 @@ export interface Message {
   deletedAt: string | null;
   /** Mensaje de seguimiento automático: 1 = del bot, 2 = plantilla. */
   followup: 1 | 2 | null;
+  /** Reacción del cliente a este mensaje (emoji). */
+  reaction: string | null;
   /** Mensaje que citó el cliente al responder; body null si se borró. */
   replyTo: {
     id: string;
@@ -139,7 +141,30 @@ export interface ChannelStatus {
   coexistence: boolean;
   /** Acceso a Meta: `invalid` si Meta rechazó el token; `expiresAt` si vence. */
   token: { invalid: { at: string; error: string | null } | null; expiresAt: string | null };
+  /** Calidad del número según Meta (WhatsApp): GREEN, YELLOW, RED o NA. */
+  quality: { rating: 'GREEN' | 'YELLOW' | 'RED' | 'NA'; label: string; checkedAt: string | null } | null;
+  /** Conversaciones por día que permite Meta. */
+  messagingLimit: { limit: string; label: string; at: string | null } | null;
   connectedAt: string;
+}
+
+/** Último estado que avisó Meta de una plantilla de WhatsApp. */
+export interface TemplateStatus {
+  name: string;
+  language: string;
+  event: string;
+  label: string;
+  /** Qué pasó, en una frase simple ("WhatsApp lo pausó porque…"). */
+  sentence: string;
+  reason: string | null;
+  /** Es la plantilla del seguimiento automático. */
+  followup: boolean;
+  category: string | null;
+  /** Conviene revisarla. */
+  problem: boolean;
+  /** No se puede enviar: los seguimientos con plantilla quedan en pausa. */
+  blocking: boolean;
+  updatedAt: string;
 }
 
 export interface Catalog {
@@ -311,7 +336,7 @@ export const api = {
     return request<{ items: ContactSummary[] }>('GET', `/contacts${qs ? `?${qs}` : ''}`);
   },
   contact: (id: string) => request<ContactDetail>('GET', `/contacts/${encodeURIComponent(id)}`),
-  channels: () => request<{ items: ChannelStatus[] }>('GET', '/channels'),
+  channels: () => request<{ items: ChannelStatus[]; templates: TemplateStatus[] }>('GET', '/channels'),
   signupConfig: () => request<SignupConfig>('GET', '/channels/whatsapp/signup'),
   connectWhatsApp: (signup: SignupResult) =>
     request<{ ok: true; name: string | null; coexistence: boolean; warnings: string[] }>('POST', '/channels/whatsapp/connect', signup),

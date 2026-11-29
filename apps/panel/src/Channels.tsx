@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, CHANNEL_LABELS, type ChannelStatus } from './api';
+import { api, CHANNEL_LABELS, type ChannelStatus, type TemplateStatus } from './api';
 import { runEmbeddedSignup, type SignupConfig } from './signup';
 
 /** Id de cuenta ficticio para el simulador local (no hay cuenta de Meta real). */
@@ -24,12 +24,25 @@ function ChannelCard({ c }: { c: ChannelStatus }) {
         {c.disconnected ? (
           <span className="chip hot">Desconectado</span>
         ) : c.token?.invalid ? (
-          <span className="chip hot">Sin acceso a Meta</span>
+          <span className="chip hot">El bot no puede enviar</span>
         ) : (
-          <span className="chip ok">Activo</span>
+          <span className="chip ok">Funcionando</span>
         )}
         {c.token?.expiresAt && !c.token.invalid && (
-          <span className="chip warn-chip">Acceso vence el {new Date(c.token.expiresAt).toLocaleDateString('es-VE')}</span>
+          <span className="chip warn-chip">Hay que reconectar antes del {new Date(c.token.expiresAt).toLocaleDateString('es-VE')}</span>
+        )}
+        {c.quality && (
+          <span
+            className={`chip ${c.quality.rating === 'RED' ? 'hot' : c.quality.rating === 'YELLOW' ? 'warn-chip' : c.quality.rating === 'GREEN' ? 'ok' : 'muted-chip'}`}
+            title="WhatsApp calcula la calidad según cuántos clientes bloquean o reportan los mensajes del negocio"
+          >
+            Calidad: {c.quality.label.toLowerCase()}
+          </span>
+        )}
+        {c.messagingLimit && (
+          <span className="chip muted-chip" title="Cuántas conversaciones nuevas por día permite WhatsApp iniciar en este número">
+            Límite: {c.messagingLimit.label}
+          </span>
         )}
         {c.coexistence && <span className="chip">También en la app del teléfono</span>}
         {c.history && (
@@ -39,11 +52,15 @@ function ChannelCard({ c }: { c: ChannelStatus }) {
           </span>
         )}
       </div>
-      {c.disconnected && <p className="notice">{c.disconnected.label} Vuelve a conectarlo con el botón de abajo.</p>}
+      {c.disconnected && (
+        <p className="notice">
+          {c.disconnected.label} Mientras siga así, el bot no contesta en este número. Para volver a conectarlo usa el botón de abajo.
+        </p>
+      )}
       {!c.disconnected && c.token?.invalid && (
         <p className="notice">
-          Meta rechazó el acceso del sistema (venció o alguien quitó la app de la cuenta). El bot no puede enviar mensajes aquí hasta volver a
-          conectar {c.channel === 'whatsapp' ? 'el número con el botón de abajo' : 'la página'}.
+          El bot perdió el permiso para enviar mensajes aquí (venció o alguien lo quitó en la cuenta del negocio). Los clientes pueden escribir,
+          pero no se les puede contestar hasta volver a conectar {c.channel === 'whatsapp' ? 'el número con el botón de abajo' : 'la página'}.
         </p>
       )}
     </li>
@@ -52,6 +69,7 @@ function ChannelCard({ c }: { c: ChannelStatus }) {
 
 export function Channels({ tick }: { tick: number }) {
   const [items, setItems] = useState<ChannelStatus[] | null>(null);
+  const [templates, setTemplates] = useState<TemplateStatus[]>([]);
   const [cfg, setCfg] = useState<SignupConfig | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string; warnings?: string[] } | null>(null);
@@ -60,7 +78,10 @@ export function Channels({ tick }: { tick: number }) {
   useEffect(() => {
     api
       .channels()
-      .then((r) => setItems(r.items))
+      .then((r) => {
+        setItems(r.items);
+        setTemplates(r.templates ?? []);
+      })
       .catch((e: Error) => setError(e.message));
   }, [tick]);
   useEffect(() => {
@@ -99,6 +120,31 @@ export function Channels({ tick }: { tick: number }) {
           <ChannelCard key={c.id} c={c} />
         ))}
       </ul>
+
+      {templates.length > 0 && (
+        <div className="card templates-box">
+          <b>Mensajes predefinidos (plantillas)</b>
+          <p className="muted small">
+            Son textos que WhatsApp revisa y aprueba antes de usarlos. Sirven para el seguimiento automático y para escribir a un cliente que lleva
+            más de 24 horas sin contestar. Aquí se ve lo último que avisó WhatsApp de cada uno.
+          </p>
+          <ul className="template-list">
+            {templates.map((t) => (
+              <li key={`${t.name}-${t.language}`}>
+                <span>
+                  {t.followup ? <b>Seguimiento automático</b> : <code>{t.name}</code>}
+                  {t.followup && <span className="muted small"> · {t.name}</span>}
+                </span>
+                <span className={`chip ${t.blocking ? 'hot' : t.problem ? 'warn-chip' : t.event === 'APPROVED' || t.event === 'REINSTATED' ? 'ok' : 'muted-chip'}`}>
+                  {t.label}
+                </span>
+                <span className="muted small">{new Date(t.updatedAt).toLocaleDateString('es-VE')}</span>
+                {t.reason && <span className="muted small template-reason">Motivo: {t.reason}.</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {cfg?.canConnect && (
         <div className="card connect-box">

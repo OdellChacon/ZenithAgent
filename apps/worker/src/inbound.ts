@@ -50,6 +50,12 @@ export type InboundOutcome =
       notice: NonNullable<ParsedEvent['account']>;
     }
   | {
+      /** Meta cambió el estado de una plantilla; `tenantIds`: negocios donde quedó guardado. */
+      result: 'template';
+      tenantIds: string[];
+      template: NonNullable<ParsedEvent['template']>;
+    }
+  | {
       /** Contacto de la agenda de la app: nombre guardado por el negocio. */
       result: 'contact';
       tenantId: string;
@@ -78,6 +84,34 @@ export async function processInboundEvent(pool: Pool, webhookEventId: string): P
     if (event.kind === 'unsupported') {
       await finishWebhookEvent(pool, row.id, 'ignored', `tipo no soportado: ${event.unsupportedType ?? 'desconocido'}`);
       return { result: 'ignored', reason: 'unsupported' };
+    }
+
+    if (event.kind === 'template' && event.template) {
+      const t = event.template;
+      const accounts = await resolveWhatsAppWaba(pool, event.channelExternalAccountId);
+      const tenantIds = [...new Set(accounts.map((a) => a.tenantId))];
+      if (!tenantIds.length) {
+        await finishWebhookEvent(pool, row.id, 'ignored', 'cuenta de WhatsApp Business (WABA) sin números registrados');
+        return { result: 'ignored', reason: 'unknown_waba' };
+      }
+      const changed: string[] = [];
+      for (const tenantId of tenantIds) {
+        // Los avisos pueden llegar desordenados: uno más viejo no pisa el estado guardado.
+        const { rowCount } = await withTenant(pool, tenantId, (c) =>
+          c.query(
+            `INSERT INTO whatsapp_template_status (tenant_id, waba_id, name, language, event, reason, category, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (tenant_id, waba_id, name, language) DO UPDATE
+               SET event = EXCLUDED.event, reason = EXCLUDED.reason, category = COALESCE(EXCLUDED.category, whatsapp_template_status.category),
+                   updated_at = EXCLUDED.updated_at
+             WHERE whatsapp_template_status.updated_at <= EXCLUDED.updated_at`,
+            [tenantId, event.channelExternalAccountId, t.name, t.language, t.event, t.reason ?? null, t.category ?? null, event.occurredAt],
+          ),
+        );
+        if (rowCount) changed.push(tenantId);
+      }
+      await finishWebhookEvent(pool, row.id, 'processed');
+      return { result: 'template', tenantIds: changed, template: t };
     }
 
     if (event.kind === 'account' && event.account?.scope === 'waba') {
@@ -115,7 +149,9 @@ export async function processInboundEvent(pool: Pool, webhookEventId: string): P
                 ? await storeAgendaContact(client, account.tenantId, event)
                 : event.kind === 'edit'
                   ? await applyEdit(client, account.tenantId, event)
-                  : await storeMessage(client, account.tenantId, account.channelAccountId, event);
+                  : event.kind === 'reaction'
+                    ? await applyReaction(client, account.tenantId, event)
+                    : await storeMessage(client, account.tenantId, account.channelAccountId, event);
       if (outcome.result === 'ignored') {
         await finishWebhookEvent(client, row.id, 'ignored', outcome.reason);
         return outcome;
@@ -227,6 +263,27 @@ async function applyEdit(client: PoolClient, tenantId: string, event: ParsedEven
           [tenantId, e.originalExternalMessageId, e.text ?? null, event.occurredAt],
         );
   if (!rows[0]) return { result: 'ignored', reason: 'edición de un mensaje que no está guardado' };
+  return { result: 'edited', tenantId, conversationId: rows[0].conversation_id };
+}
+
+/**
+ * El cliente reaccionó (o quitó la reacción) a un mensaje de su conversación. Queda en el
+ * mensaje; no despierta al bot. Si llegan desordenadas, gana la más reciente.
+ */
+async function applyReaction(client: PoolClient, tenantId: string, event: ParsedEvent): Promise<InboundOutcome> {
+  const r = event.reaction;
+  if (!r || !event.from) throw new Error('Reacción sin datos');
+  const { rows } = await client.query<{ conversation_id: string }>(
+    `UPDATE messages m SET customer_reaction = $3, reacted_at = $4
+      WHERE m.tenant_id = $1 AND m.external_message_id = $2 AND m.deleted_at IS NULL
+        AND (m.reacted_at IS NULL OR m.reacted_at <= $4)
+        AND m.conversation_id IN (
+          SELECT c.id FROM conversations c JOIN contact_identities ci ON ci.contact_id = c.contact_id
+           WHERE ci.tenant_id = $1 AND ci.channel = $5 AND ci.external_user_id = $6)
+      RETURNING m.conversation_id`,
+    [tenantId, r.externalMessageId, r.emoji, event.occurredAt, event.channel, event.from.externalUserId],
+  );
+  if (!rows[0]) return { result: 'ignored', reason: 'reacción a un mensaje que no está guardado' };
   return { result: 'edited', tenantId, conversationId: rows[0].conversation_id };
 }
 
@@ -451,6 +508,15 @@ async function applyAccountNotice(client: PoolClient, channelAccountId: string, 
     await client.query(
       `UPDATE channel_accounts SET disconnected_at = COALESCE(disconnected_at, $2), disconnect_reason = $3 WHERE id = $1`,
       [channelAccountId, event.occurredAt, notice.reason ?? notice.event ?? null],
+    );
+  } else if (notice.type === 'limit') {
+    // El aviso es de la WABA: se aplica al número que nombra (si el nombre guardado trae sus dígitos).
+    await client.query(
+      `UPDATE channel_accounts SET messaging_limit = $2, messaging_limit_at = $3
+        WHERE id = $1 AND (messaging_limit_at IS NULL OR messaging_limit_at <= $3)
+          AND ($4::text IS NULL OR regexp_replace(coalesce(display_name, ''), '\\D', '', 'g') = ''
+               OR position($4 in regexp_replace(coalesce(display_name, ''), '\\D', '', 'g')) > 0)`,
+      [channelAccountId, notice.limit ?? null, event.occurredAt, notice.displayPhone ?? null],
     );
   } else if (notice.type === 'reconnected') {
     // Un aviso viejo de reconexión no borra una desconexión posterior.

@@ -86,6 +86,28 @@ const sendSchema = z.object({
   channel: channelSchema,
 });
 
+const reactSchema = z.object({
+  from: z.string().regex(/^\d{8,15}$/, 'Número inválido'),
+  name: z.string().trim().min(1).max(60),
+  messageId: z.string().trim().min(1).max(200),
+  /** Sin emoji: el cliente quita su reacción. */
+  emoji: z.string().trim().min(1).max(16).optional(),
+  channel: channelSchema,
+});
+
+const metaEventSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('template'),
+    wabaId: z.string().regex(/^\d{1,30}$/),
+    name: z.string().min(1).max(512),
+    language: z.string().min(1).max(20).default('es'),
+    event: z.string().regex(/^[A-Z_]{3,40}$/),
+    reason: z.string().regex(/^[A-Z_]{2,40}$/).optional(),
+  }),
+  z.object({ kind: z.literal('limit'), wabaId: z.string().regex(/^\d{1,30}$/), limit: z.string().regex(/^TIER_[A-Z0-9_]{1,20}$/) }),
+  z.object({ kind: z.literal('quality'), rating: z.enum(['GREEN', 'YELLOW', 'RED', 'NA']) }),
+]);
+
 const readSchema = z.object({
   messaging_product: z.literal('whatsapp'),
   status: z.literal('read'),
@@ -238,6 +260,8 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
   /** Mensajes que mandó cada cliente (wamid → número), para aceptar el "leído" como Meta. */
   const inbound = new Map<string, string>();
   let seq = 0;
+  /** Calidad del número simulado (la cambia /api/sim/meta-event). */
+  let quality: 'GREEN' | 'YELLOW' | 'RED' | 'NA' = 'GREEN';
 
   async function postWebhook(payload: unknown, channel: SimChannel = 'whatsapp'): Promise<number> {
     const raw = JSON.stringify(payload);
@@ -370,6 +394,78 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
       entry: [{ id: account, time: Date.now(), messaging: [{ recipient: { id: account }, timestamp: Date.now(), ...event }] }],
     };
   };
+
+  /**
+   * Reacción del cliente a un mensaje del negocio (sin emoji: la quita), como la manda Meta:
+   * en WhatsApp es un mensaje de tipo "reaction"; en Messenger e Instagram, el campo reaction.
+   */
+  app.post('/api/react', async (req, reply) => {
+    const parsed = reactSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: { code: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Datos inválidos' } });
+    }
+    const { from, name, messageId, emoji, channel } = parsed.data;
+    let status: number;
+    try {
+      if (channel !== 'whatsapp') {
+        rememberMetaUser(from, { channel, name });
+        status = await postWebhook(
+          metaEnvelope(channel, { sender: { id: from }, reaction: { mid: messageId, action: emoji ? 'react' : 'unreact', ...(emoji ? { emoji } : {}) } }),
+          channel,
+        );
+      } else {
+        const id = `wamid.SIMR${Date.now()}${++seq}`;
+        status = await postWebhook(
+          envelope({
+            contacts: [{ profile: { name }, wa_id: from }],
+            messages: [{ from, id, timestamp: String(Math.floor(Date.now() / 1000)), type: 'reaction', reaction: { message_id: messageId, ...(emoji ? { emoji } : {}) } }],
+          }),
+        );
+      }
+    } catch {
+      return reply.code(502).send({ error: { code: 'gateway_unreachable', message: `No se pudo conectar con el gateway en ${deps.gatewayUrl}` } });
+    }
+    if (status !== 200) return reply.code(502).send({ error: { code: 'gateway_rejected', message: `El gateway respondió ${status}` } });
+    return { ok: true };
+  });
+
+  /**
+   * Avisos de Meta a la cuenta (para probar el panel sin una cuenta real): cambio de estado de
+   * una plantilla, límite de conversaciones del número y calidad del número (esta última la lee
+   * la revisión diaria del worker al pedir los datos del número).
+   */
+  app.post('/api/sim/meta-event', async (req, reply) => {
+    const parsed = metaEventSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: { code: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Datos inválidos' } });
+    }
+    const e = parsed.data;
+    if (e.kind === 'quality') {
+      quality = e.rating;
+      return { ok: true, quality };
+    }
+    const time = Math.floor(Date.now() / 1000);
+    const value =
+      e.kind === 'template'
+        ? {
+            event: e.event,
+            message_template_id: Number(String(time).slice(-6)),
+            message_template_name: e.name,
+            message_template_language: e.language,
+            reason: e.reason ?? 'NONE',
+            message_template_category: 'UTILITY',
+          }
+        : { display_phone_number: '+58 414-0000000', event: 'THROUGHPUT_UPGRADE', max_daily_conversations_per_business: e.limit };
+    const field = e.kind === 'template' ? 'message_template_status_update' : 'phone_number_quality_update';
+    let status: number;
+    try {
+      status = await postWebhook({ object: 'whatsapp_business_account', entry: [{ id: e.wabaId, time, changes: [{ field, value }] }] });
+    } catch {
+      return reply.code(502).send({ error: { code: 'gateway_unreachable', message: `No se pudo conectar con el gateway en ${deps.gatewayUrl}` } });
+    }
+    if (status !== 200) return reply.code(502).send({ error: { code: 'gateway_rejected', message: `El gateway respondió ${status}` } });
+    return { ok: true };
+  });
 
   async function sendCustomerWebhook(
     reply: import('fastify').FastifyReply,
@@ -800,6 +896,7 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
         verified_name: 'Simulador IMM',
         is_on_biz_app: true,
         platform_type: 'CLOUD_API',
+        quality_rating: quality,
       };
     }
     const item = media.get(req.params.mediaId);

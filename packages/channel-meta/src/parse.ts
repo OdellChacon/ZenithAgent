@@ -37,6 +37,11 @@ const messagingSchema = z
       .optional(),
     message_edit: z.object({ mid: z.string().min(1), text: z.string().optional() }).passthrough().optional(),
     delivery: z.object({ mids: z.array(z.string()).optional(), watermark: z.number().optional() }).passthrough().optional(),
+    // Campo message_reactions. Al quitarla (unreact) puede faltar el emoji.
+    reaction: z
+      .object({ mid: z.string().min(1), action: z.string().optional(), emoji: z.string().optional(), reaction: z.string().optional() })
+      .passthrough()
+      .optional(),
     postback: z.object({ title: z.string().optional(), payload: z.string().optional(), mid: z.string().optional() }).passthrough().optional(),
   })
   .passthrough();
@@ -66,6 +71,9 @@ const ATTACHMENT_TYPES: Record<string, MediaType> = {
   file: 'document',
   sticker: 'sticker',
 };
+
+/** Nombre de la reacción de Meta → emoji, por si el aviso no trae el emoji. */
+const REACTION_EMOJI: Record<string, string> = { smile: '😆', angry: '😡', sad: '😢', wow: '😮', love: '❤️', like: '👍' };
 
 const toIso = (ms: number | undefined) => {
   const d = new Date(ms ?? Date.now());
@@ -102,6 +110,22 @@ function toEvents(channel: Channel, accountId: string, raw: unknown): ParsedEven
           byBusiness: m.sender.id === accountId,
           ...(m.message_edit.text !== undefined ? { text: m.message_edit.text } : {}),
         },
+      },
+    ];
+  }
+
+  if (m.reaction) {
+    // Solo las del cliente; la página también puede reaccionar desde la bandeja de Meta.
+    if (m.sender.id === accountId) return [];
+    const r = m.reaction;
+    const emoji = r.action === 'unreact' ? null : r.emoji?.trim().slice(0, 16) || (r.reaction ? REACTION_EMOJI[r.reaction] ?? '👍' : null);
+    return [
+      {
+        ...base,
+        kind: 'reaction',
+        externalEventId: `reaction:${r.mid}:${m.sender.id}:${m.timestamp ?? ''}:${r.action ?? 'react'}`,
+        from: { externalUserId: m.sender.id },
+        reaction: { externalMessageId: r.mid, emoji },
       },
     ];
   }

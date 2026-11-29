@@ -134,10 +134,10 @@ export function historyWebhook(history: Record<string, unknown>[]) {
   };
 }
 
-export function accountUpdateWebhook(value: Record<string, unknown>, entryId = 'WABA_ID', time = 1763632800) {
+export function accountUpdateWebhook(value: Record<string, unknown>, entryId = 'WABA_ID', time = 1763632800, field = 'account_update') {
   return {
     object: 'whatsapp_business_account',
-    entry: [{ id: entryId, time, changes: [{ field: 'account_update', value }] }],
+    entry: [{ id: entryId, time, changes: [{ field, value }] }],
   };
 }
 

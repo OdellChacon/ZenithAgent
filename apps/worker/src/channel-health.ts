@@ -1,5 +1,5 @@
 import { decryptCredentials, type Channel } from '@zenith/core';
-import { getPhoneInfo, isMetaAuthError } from '@zenith/channel-whatsapp';
+import { getPhoneInfo, isMetaAuthError, type QualityRating } from '@zenith/channel-whatsapp';
 import { getPageInfo, MetaOnboardingError } from '@zenith/channel-meta';
 import { withTenant, type Pool } from '@zenith/db';
 import type { Mailer } from './notify.js';
@@ -26,7 +26,13 @@ export interface ChannelHealthDeps {
 export const TOKEN_EXPIRY_WARNING_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-export type HealthFinding = { tenantId: string; channelAccountId: string; state: 'invalid' | 'expiring' | 'recovered' };
+/**
+ * quality_low: la calidad del número bajó a amarilla o roja (Meta puede limitarlo).
+ * quality_ok: volvió a verde. Solo se avisa cuando cambia.
+ */
+export type HealthFinding =
+  | { tenantId: string; channelAccountId: string; state: 'invalid' | 'expiring' | 'recovered' | 'quality_ok' }
+  | { tenantId: string; channelAccountId: string; state: 'quality_low'; quality: 'YELLOW' | 'RED' };
 
 interface AccountRow {
   id: string;
@@ -35,10 +41,21 @@ interface AccountRow {
   credentials_enc: Buffer;
   credentials_invalid_at: Date | null;
   token_expires_at: Date | null;
+  quality_rating: QualityRating | null;
 }
 
-/** Pregunta a Meta por la cuenta. 'invalid' si rechaza el token; 'unknown' si falló por otra cosa. */
-async function probe(deps: ChannelHealthDeps, row: AccountRow): Promise<'ok' | 'invalid' | 'unknown'> {
+const QUALITY_RANK: Record<QualityRating, number> = { NA: 0, GREEN: 0, YELLOW: 1, RED: 2 };
+
+/**
+ * Pregunta a Meta por la cuenta. 'invalid' si rechaza el token; 'unknown' si falló por otra cosa.
+ * En WhatsApp, de paso, trae la calidad del número.
+ */
+async function probe(deps: ChannelHealthDeps, row: AccountRow): Promise<{ state: 'ok' | 'invalid' | 'unknown'; quality?: QualityRating | null }> {
+  const res = await probeState(deps, row);
+  return typeof res === 'string' ? { state: res } : res;
+}
+
+async function probeState(deps: ChannelHealthDeps, row: AccountRow): Promise<'ok' | 'invalid' | 'unknown' | { state: 'ok'; quality: QualityRating | null }> {
   let creds: { accessToken?: string; pageId?: string };
   try {
     creds = JSON.parse(decryptCredentials(row.credentials_enc, deps.masterKey, row.id)) as typeof creds;
@@ -52,8 +69,10 @@ async function probe(deps: ChannelHealthDeps, row: AccountRow): Promise<'ok' | '
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
   };
   try {
-    if (row.channel === 'whatsapp') await getPhoneInfo(graph, creds.accessToken, row.external_account_id);
-    else {
+    if (row.channel === 'whatsapp') {
+      const info = await getPhoneInfo(graph, creds.accessToken, row.external_account_id);
+      return { state: 'ok', quality: info.qualityRating };
+    } else {
       const pageId = row.channel === 'messenger' ? row.external_account_id : creds.pageId;
       if (!pageId) return 'unknown';
       await getPageInfo(graph, creds.accessToken, pageId);
@@ -76,7 +95,7 @@ export async function checkChannelTokens(deps: ChannelHealthDeps): Promise<Healt
     const accounts = await withTenant(deps.pool, tenantId, async (c) =>
       (
         await c.query<AccountRow>(
-          `SELECT id, channel, external_account_id, credentials_enc, credentials_invalid_at, token_expires_at
+          `SELECT id, channel, external_account_id, credentials_enc, credentials_invalid_at, token_expires_at, quality_rating
              FROM channel_accounts
             WHERE status = 'active' AND credentials_enc IS NOT NULL AND channel IN ('whatsapp', 'messenger', 'instagram')
               AND (credentials_checked_at IS NULL OR credentials_checked_at < $1)`,
@@ -85,7 +104,7 @@ export async function checkChannelTokens(deps: ChannelHealthDeps): Promise<Healt
       ).rows,
     );
     for (const row of accounts) {
-      const state = await probe(deps, row);
+      const { state, quality } = await probe(deps, row);
       // false si la cuenta se volvió a conectar mientras se revisaba: lo revisado ya no aplica.
       const applied = await withTenant(deps.pool, tenantId, async (c) => {
         if (state === 'invalid') {
@@ -98,9 +117,10 @@ export async function checkChannelTokens(deps: ChannelHealthDeps): Promise<Healt
         }
         if (state === 'ok') {
           return (await c.query(
-            `UPDATE channel_accounts SET credentials_invalid_at = NULL, credentials_error = NULL, credentials_checked_at = $2
+            `UPDATE channel_accounts SET credentials_invalid_at = NULL, credentials_error = NULL, credentials_checked_at = $2,
+                    quality_rating = COALESCE($4, quality_rating), quality_checked_at = CASE WHEN $4::text IS NULL THEN quality_checked_at ELSE $2 END
               WHERE id = $1 AND credentials_enc = $3`,
-            [row.id, now, row.credentials_enc],
+            [row.id, now, row.credentials_enc, quality ?? null],
           )).rowCount === 1;
         }
         // Meta no respondió o falló por otra cosa: se vuelve a probar en la próxima pasada.
@@ -110,6 +130,15 @@ export async function checkChannelTokens(deps: ChannelHealthDeps): Promise<Healt
       if (!applied) continue;
       if (state === 'invalid' && !row.credentials_invalid_at) findings.push({ tenantId, channelAccountId: row.id, state: 'invalid' });
       if (state === 'ok' && row.credentials_invalid_at) findings.push({ tenantId, channelAccountId: row.id, state: 'recovered' });
+      // Calidad: se avisa al empeorar (a amarilla o roja) y cuando vuelve a verde.
+      if (state === 'ok' && quality && quality !== row.quality_rating) {
+        const before = row.quality_rating ? QUALITY_RANK[row.quality_rating] : 0;
+        if ((quality === 'YELLOW' || quality === 'RED') && QUALITY_RANK[quality] > before) {
+          findings.push({ tenantId, channelAccountId: row.id, state: 'quality_low', quality });
+        } else if (quality === 'GREEN' && before > 0) {
+          findings.push({ tenantId, channelAccountId: row.id, state: 'quality_ok' });
+        }
+      }
       if (
         state === 'ok' &&
         row.token_expires_at &&
@@ -191,10 +220,11 @@ export async function notifyCredentials(
       : `El acceso a ${channel} de ${info.tenant} vence${when ? ` el ${when}` : ' pronto'}`;
   const body =
     state === 'invalid'
-      ? `Meta rechazó el acceso del sistema a ${info.name} (${channel}): el permiso venció o alguien quitó la app de la cuenta. ` +
-        'Mientras tanto el bot no puede enviar mensajes en esa cuenta. Hay que volver a conectarla desde el panel.'
-      : `El acceso del sistema a ${info.name} (${channel}) vence${when ? ` el ${when}` : ' en menos de una semana'}. ` +
-        'Para que el bot no deje de responder, vuelvan a conectar la cuenta desde el panel antes de esa fecha.';
+      ? `El bot perdió el permiso para enviar mensajes en ${info.name} (${channel}): el permiso venció o alguien lo quitó en la cuenta del negocio. ` +
+        'Los clientes pueden seguir escribiendo, pero no se les puede contestar. ' +
+        'Qué hacer: avisen a quien administra la cuenta para que la vuelva a conectar desde el panel.'
+      : `El permiso del bot en ${info.name} (${channel}) vence${when ? ` el ${when}` : ' en menos de una semana'}. ` +
+        'Qué hacer: pidan a quien administra la cuenta que la vuelva a conectar desde el panel antes de esa fecha, para que el bot no deje de contestar.';
   try {
     await deps.mailer.send({
       to: recipients.map((r) => r.email),

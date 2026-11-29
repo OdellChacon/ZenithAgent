@@ -7,6 +7,7 @@ import {
   INBOUND_MAX_ATTEMPTS,
   parseMasterKey,
   QUEUES,
+  TEMPLATE_PROBLEM_EVENTS,
   tenantEventsChannel,
   type BrainJobData,
   type InboundJobData,
@@ -21,7 +22,7 @@ import { createPool, purgeOldWebhookEvents, reclaimStaleWebhookEvents } from '@z
 import { processBrainJob } from './brain-job.js';
 import { processInboundEvent } from './inbound.js';
 import { processOutbound } from './outbound.js';
-import { notifyDisconnection, processNotifyJob } from './notify.js';
+import { notifyDisconnection, notifyQualityDrop, notifyTemplateProblem, processNotifyJob } from './notify.js';
 import { runFollowups } from './followups.js';
 import { checkChannelTokens, notifyCredentials } from './channel-health.js';
 import { createLogMailer, createSmtpMailer } from './mailer.js';
@@ -116,6 +117,18 @@ const inboundWorker = new Worker<InboundJobData>(
     }
     if (outcome.result === 'history' && outcome.imported > 0) {
       await publish(outcome.tenantId, { type: 'conversation.updated', conversationId: outcome.conversationId });
+    }
+    if (outcome.result === 'template') {
+      for (const tenantId of outcome.tenantIds) {
+        await publish(tenantId, { type: 'channel.updated' });
+        if (!TEMPLATE_PROBLEM_EVENTS.has(outcome.template.event)) continue;
+        try {
+          const sent = await notifyTemplateProblem({ pool, mailer, panelUrl: env.PANEL_URL }, tenantId, outcome.template);
+          log.warn({ tenantId, template: outcome.template, mail: sent.result }, 'problema con una plantilla de WhatsApp');
+        } catch (err) {
+          log.error({ err, tenantId }, 'No se pudo enviar el correo de la plantilla');
+        }
+      }
     }
     if (outcome.result === 'account') {
       for (const tenantId of outcome.tenantIds) {
@@ -303,8 +316,16 @@ async function healthTick() {
       log: (msg, data) => log.warn(data, msg),
     });
     for (const f of findings) {
-      if (f.state === 'recovered') await publish(f.tenantId, { type: 'channel.updated' });
-      else await alertCredentials(f.tenantId, f.channelAccountId, f.state);
+      if (f.state === 'recovered' || f.state === 'quality_ok') await publish(f.tenantId, { type: 'channel.updated' });
+      else if (f.state === 'quality_low') {
+        await publish(f.tenantId, { type: 'channel.updated' });
+        try {
+          const sent = await notifyQualityDrop({ pool, mailer, panelUrl: env.PANEL_URL }, f.tenantId, f.channelAccountId, f.quality);
+          log.warn({ tenantId: f.tenantId, channelAccountId: f.channelAccountId, quality: f.quality, mail: sent.result }, 'bajó la calidad del número');
+        } catch (err) {
+          log.error({ err, tenantId: f.tenantId }, 'No se pudo enviar el correo de calidad');
+        }
+      } else await alertCredentials(f.tenantId, f.channelAccountId, f.state);
     }
   } catch (err) {
     log.error({ err: (err as Error).message }, 'falló la revisión de tokens');

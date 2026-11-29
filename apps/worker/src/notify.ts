@@ -1,5 +1,12 @@
 import { withTenant, type Pool } from '@zenith/db';
-import { disconnectReasonLabel, type NotifyJobData } from '@zenith/core';
+import {
+  disconnectReasonLabel,
+  qualityLabel,
+  TEMPLATE_BLOCKING_EVENTS,
+  templateEventSentence,
+  templateReasonLabel,
+  type NotifyJobData,
+} from '@zenith/core';
 
 export interface MailMessage {
   to: string[];
@@ -73,6 +80,84 @@ export async function processNotifyJob(deps: { pool: Pool; mailer: Mailer; panel
   return { result: 'sent', recipients: recipients.length };
 }
 
+/** Correo corto al equipo del negocio (quienes reciben avisos), con enlace al panel. */
+async function mailTeam(
+  deps: { pool: Pool; mailer: Mailer; panelUrl: string },
+  tenantId: string,
+  subject: (tenant: string) => string,
+  paragraphs: string[],
+  path = '/whatsapp',
+): Promise<NotifyOutcome> {
+  const tenant = await withTenant(deps.pool, tenantId, async (c) => (await c.query<{ name: string }>('SELECT name FROM tenants WHERE id = $1', [tenantId])).rows[0]);
+  if (!tenant) return { result: 'skipped', reason: 'not_found' };
+  const { rows: recipients } = await deps.pool.query<{ email: string }>(
+    `SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id
+      WHERE m.tenant_id = $1 AND m.notify_email AND u.status = 'active'`,
+    [tenantId],
+  );
+  if (!recipients.length) return { result: 'skipped', reason: 'no_recipients' };
+  const link = new URL(path, deps.panelUrl).toString();
+  await deps.mailer.send({
+    to: recipients.map((r) => r.email),
+    subject: subject(tenant.name),
+    text: `${paragraphs.join('\n\n')}\n\nPanel: ${link}\n`,
+    html: `${paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('')}<p><a href="${escapeHtml(link)}">Abrir el panel</a></p>`,
+  });
+  return { result: 'sent', recipients: recipients.length };
+}
+
+/** La calidad de un número de WhatsApp bajó a media o baja (revisión diaria). */
+export async function notifyQualityDrop(
+  deps: { pool: Pool; mailer: Mailer; panelUrl: string },
+  tenantId: string,
+  channelAccountId: string,
+  quality: 'YELLOW' | 'RED',
+): Promise<NotifyOutcome> {
+  const number = await withTenant(deps.pool, tenantId, async (c) =>
+    (await c.query<{ name: string }>('SELECT coalesce(display_name, external_account_id) AS name FROM channel_accounts WHERE id = $1', [channelAccountId])).rows[0]?.name,
+  );
+  const label = qualityLabel(quality).toLowerCase();
+  const what = number ? `del número ${number}` : 'de su número de WhatsApp';
+  return mailTeam(deps, tenantId, (tenant) => `WhatsApp bajó la calidad ${what} (${tenant})`, [
+    quality === 'RED'
+      ? `WhatsApp marcó como ${label} la calidad ${what}. Esto pasa cuando varios clientes bloquean o reportan los mensajes del negocio. Si sigue así, WhatsApp puede limitar a cuántas personas se les puede escribir por día.`
+      : `La calidad ${what} bajó a ${label}. Esto pasa cuando algunos clientes bloquean o reportan los mensajes del negocio. Por ahora no hay ninguna limitación.`,
+    'Qué hacer: escriban solo a clientes que pidieron información y no insistan a quien no responde. La calidad mejora sola con el tiempo si no hay más reportes.',
+  ]);
+}
+
+/** WhatsApp rechazó, pausó, desactivó o advirtió sobre una plantilla (mensaje predefinido). */
+export async function notifyTemplateProblem(
+  deps: { pool: Pool; mailer: Mailer; panelUrl: string },
+  tenantId: string,
+  template: { name: string; language: string; event: string; reason?: string },
+): Promise<NotifyOutcome> {
+  const followupName = await withTenant(deps.pool, tenantId, async (c) =>
+    (await c.query<{ name: string | null }>(`SELECT settings->'followups'->'template'->>'name' AS name FROM tenants WHERE id = $1`, [tenantId])).rows[0]?.name,
+  );
+  const isFollowup = followupName === template.name;
+  const subjectName = isFollowup ? 'el mensaje de seguimiento automático' : `el mensaje predefinido «${template.name}»`;
+  const reason = templateReasonLabel(template.reason);
+  const blocking = TEMPLATE_BLOCKING_EVENTS.has(template.event);
+  const what = isFollowup
+    ? blocking
+      ? 'El bot sigue contestando normalmente. Lo único que deja de salir es el recordatorio automático a los clientes que no respondieron en más de un día.'
+      : 'Todavía se está enviando, pero si siguen los reportes WhatsApp lo puede pausar.'
+    : blocking
+      ? 'Mientras tanto no se puede usar para escribir a clientes que llevan más de 24 horas sin contestar.'
+      : 'Todavía se puede usar, pero si siguen los reportes WhatsApp lo puede pausar.';
+  return mailTeam(
+    deps,
+    tenantId,
+    (tenant) => `${blocking ? 'Se detuvo' : 'Advertencia sobre'} ${subjectName} de WhatsApp (${tenant})`,
+    [
+      `${subjectName.charAt(0).toUpperCase()}${subjectName.slice(1)} ${blocking ? 'está detenido' : 'tiene una advertencia'}: ${templateEventSentence(template.event)}.${reason ? ` Motivo que dio WhatsApp: ${reason}.` : ''}`,
+      what,
+      `Qué hacer: avisen a quien administra la cuenta de WhatsApp del negocio para que lo revise${blocking ? ' y lo vuelva a activar' : ''}. (Nombre interno: ${template.name}, idioma ${template.language}.)`,
+    ],
+  );
+}
+
 /**
  * Avisa por correo que Meta desconectó un número: mientras siga así, el bot no recibe ni
  * contesta mensajes en ese número y los clientes solo los ve quien tenga el teléfono.
@@ -107,12 +192,13 @@ export async function notifyDisconnection(
   const numbers = info.numbers.length ? info.numbers.join(', ') : 'WhatsApp';
   const link = new URL('/', deps.panelUrl).toString();
   const steps =
-    'Mientras siga desconectado, el bot no recibe ni contesta mensajes en ese número; los clientes solo se ven en el teléfono. ' +
-    'Hay que volver a conectarlo desde el panel. Si el motivo es inactividad, abran WhatsApp Business en el teléfono al menos cada 13 días.';
+    'Mientras siga desconectado, el bot no contesta en ese número: atiendan a los clientes desde el teléfono. ' +
+    'Qué hacer: avisen a quien administra la cuenta de WhatsApp del negocio para volver a conectarlo desde el panel. ' +
+    'Para que no vuelva a pasar, abran WhatsApp Business en el teléfono del negocio al menos una vez cada 13 días.';
   await deps.mailer.send({
     to: recipients.map((r) => r.email),
-    subject: `WhatsApp desconectado en ${info.tenant}: el bot dejó de atender`,
-    text: `Meta desconectó ${numbers} de ${info.tenant}.
+    subject: `El WhatsApp de ${info.tenant} se desconectó: el bot dejó de contestar`,
+    text: `WhatsApp desconectó ${numbers} de ${info.tenant}.
 
 Motivo: ${why}
 
@@ -121,7 +207,7 @@ ${steps}
 Panel: ${link}
 `,
     html:
-      `<p>Meta desconectó <b>${escapeHtml(numbers)}</b> de ${escapeHtml(info.tenant)}.</p>` +
+      `<p>WhatsApp desconectó <b>${escapeHtml(numbers)}</b> de ${escapeHtml(info.tenant)}.</p>` +
       `<p><b>Motivo:</b> ${escapeHtml(why)}</p><p>${escapeHtml(steps)}</p>` +
       `<p><a href="${escapeHtml(link)}">Abrir el panel</a></p>`,
   });

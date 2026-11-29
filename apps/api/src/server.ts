@@ -23,7 +23,24 @@ import {
 } from '@zenith/channel-whatsapp';
 import { downloadCustomerMedia, META_MAX_IMAGE_BYTES } from '@zenith/channel-meta';
 import { agentFileSpec, sniffFile, AGENT_FILE_MAX_BYTES, CATALOG_MAX_BYTES, catalogSendLimit } from './files.js';
-import { decryptCredentials, disconnectReasonLabel, dummyHash, encryptCredentials, outboundIdempotencyKey, verifyPassword, windowState, type Channel, type PanelEvent } from '@zenith/core';
+import {
+  decryptCredentials,
+  disconnectReasonLabel,
+  dummyHash,
+  encryptCredentials,
+  messagingLimitLabel,
+  outboundIdempotencyKey,
+  qualityLabel,
+  TEMPLATE_BLOCKING_EVENTS,
+  TEMPLATE_PROBLEM_EVENTS,
+  templateEventLabel,
+  templateEventSentence,
+  templateReasonLabel,
+  verifyPassword,
+  windowState,
+  type Channel,
+  type PanelEvent,
+} from '@zenith/core';
 import { withTenant, type Pool, type PoolClient } from '@zenith/db';
 
 import {
@@ -286,7 +303,7 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
         await c.query(
           `SELECT * FROM (
              SELECT m.id, m.direction, m.author, m.type, m.body, m.attachments, m.created_at, m.seq, su.name AS sent_by,
-                    o.status AS delivery, m.edited_at, m.deleted_at,
+                    o.status AS delivery, m.edited_at, m.deleted_at, m.customer_reaction,
                     q.id AS q_id, q.author AS q_author, q.type AS q_type, q.attachments AS q_attachments,
                     CASE WHEN q.deleted_at IS NULL THEN q.body END AS q_body
                FROM messages m
@@ -341,6 +358,8 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
         deletedAt: m.deleted_at,
         // 1 = mensaje de seguimiento del bot; 2 = plantilla de seguimiento.
         followup: Array.isArray(m.attachments) ? (m.attachments[0]?.followup ?? null) : null,
+        // Reacción del cliente a este mensaje (emoji), si la dejó.
+        reaction: m.customer_reaction ?? null,
         // Mensaje que citó el cliente al responder (p. ej. una foto del bot).
         replyTo: m.q_id
           ? {
@@ -1306,15 +1325,58 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           token_expires_at: Date | null;
           credentials_invalid_at: Date | null;
           credentials_error: string | null;
+          quality_rating: string | null;
+          quality_checked_at: Date | null;
+          messaging_limit: string | null;
+          messaging_limit_at: Date | null;
         }>(
           `SELECT id, channel, display_name, disconnected_at, disconnect_reason, history_status, history_progress, on_biz_app, connected_at,
-                  token_expires_at, credentials_invalid_at, credentials_error
+                  token_expires_at, credentials_invalid_at, credentials_error, quality_rating, quality_checked_at, messaging_limit, messaging_limit_at
              FROM channel_accounts WHERE status = 'active' ORDER BY connected_at`,
         )
       ).rows,
     );
+    const { templates, followupTemplate } = await tenant(req, async (c) => ({
+      templates: (
+        await c.query<{ name: string; language: string; event: string; reason: string | null; category: string | null; updated_at: Date }>(
+          `SELECT DISTINCT ON (name, language) name, language, event, reason, category, updated_at
+             FROM whatsapp_template_status ORDER BY name, language, updated_at DESC`,
+        )
+      ).rows,
+      // Nombre de la plantilla del seguimiento automático, para explicarla con palabras simples.
+      followupTemplate: (
+        await c.query<{ name: string | null }>(`SELECT settings->'followups'->'template'->>'name' AS name FROM tenants WHERE id = app_current_tenant()`)
+      ).rows[0]?.name,
+    }));
     return {
+      /**
+       * Último estado que avisó Meta de cada plantilla. `problem`: conviene revisarla;
+       * `blocking`: no se puede enviar (los seguimientos con plantilla quedan en pausa).
+       */
+      templates: templates.map((t) => ({
+        name: t.name,
+        language: t.language,
+        event: t.event,
+        label: templateEventLabel(t.event),
+        /** Qué pasó, en una frase simple ("WhatsApp lo pausó porque…"). */
+        sentence: templateEventSentence(t.event),
+        reason: templateReasonLabel(t.reason),
+        /** Es la plantilla del seguimiento automático (el panel la nombra así). */
+        followup: Boolean(followupTemplate && t.name === followupTemplate),
+        category: t.category,
+        problem: TEMPLATE_PROBLEM_EVENTS.has(t.event),
+        blocking: TEMPLATE_BLOCKING_EVENTS.has(t.event),
+        updatedAt: t.updated_at.toISOString(),
+      })),
       items: rows.map((r) => ({
+        /** Calidad del número según Meta (solo WhatsApp), de la revisión diaria. */
+        quality: r.quality_rating
+          ? { rating: r.quality_rating, label: qualityLabel(r.quality_rating), checkedAt: r.quality_checked_at?.toISOString() ?? null }
+          : null,
+        /** Conversaciones por día que permite Meta (aviso de Meta al cambiar). */
+        messagingLimit: r.messaging_limit
+          ? { limit: r.messaging_limit, label: messagingLimitLabel(r.messaging_limit), at: r.messaging_limit_at?.toISOString() ?? null }
+          : null,
         id: r.id,
         channel: r.channel,
         name: r.display_name ?? 'Número sin nombre',

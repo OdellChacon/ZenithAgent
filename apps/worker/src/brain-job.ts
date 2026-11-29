@@ -142,8 +142,8 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
     ]);
     const history = await client.query<Snapshot['history'][number]>(
       `SELECT id, direction, author, type, body, external_media_id, media_url, mime_type, file_name AS "fileName", catalog_title AS "catalogTitle",
-              reply_to AS "replyTo" FROM (
-         SELECT m.id, m.direction, m.author, m.type, m.body, m.seq,
+              reply_to AS "replyTo", customer_reaction AS "customerReaction" FROM (
+         SELECT m.id, m.direction, m.author, m.type, m.body, m.seq, m.customer_reaction,
                 nullif(m.attachments->0->>'externalMediaId', '') AS external_media_id, m.attachments->0->>'url' AS media_url,
                 m.attachments->0->>'mimeType' AS mime_type, m.attachments->0->>'filename' AS file_name,
                 CASE WHEN m.attachments->0 ? 'catalogId' THEN m.attachments->0->>'title' END AS catalog_title,

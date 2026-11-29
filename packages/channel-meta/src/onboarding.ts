@@ -4,8 +4,8 @@
  * 1. GET /{page_id}?fields=name,instagram_business_account{id,username} → nombre y cuenta de IG.
  * 2. POST /{page_id}/subscribed_apps con los campos de mensajería → la app recibe los webhooks.
  * Los campos de la página (Messenger) son messages, message_echoes, message_edits,
- * message_deliveries y messaging_postbacks. Instagram se suscribe en la configuración del
- * webhook de la app (objeto "instagram", campo messages).
+ * message_deliveries, message_reactions y messaging_postbacks. Instagram se suscribe en la
+ * configuración del webhook de la app (objeto "instagram", campos messages y message_reactions).
  */
 export interface MetaGraphConfig {
   graphApiVersion: string;
@@ -24,7 +24,7 @@ export class MetaOnboardingError extends Error {
   }
 }
 
-export const MESSENGER_SUBSCRIBED_FIELDS = ['messages', 'message_echoes', 'message_edits', 'message_deliveries', 'messaging_postbacks'];
+export const MESSENGER_SUBSCRIBED_FIELDS = ['messages', 'message_echoes', 'message_edits', 'message_deliveries', 'message_reactions', 'messaging_postbacks'];
 
 function url(config: MetaGraphConfig, path: string, query: Record<string, string> = {}): string {
   if (!/^v\d+\.\d+$/.test(config.graphApiVersion)) throw new MetaOnboardingError('META_GRAPH_API_VERSION debe tener la forma vNN.N');

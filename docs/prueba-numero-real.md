@@ -31,6 +31,7 @@ detalle está en `zc logs worker` y en el panel (mensaje con "No se envió").
 | W1 | Conectar el número desde el panel (WhatsApp → Conectar) | Queda "Activo"; si estaba en la app WhatsApp Business, "También en la app del teléfono" y empieza a importar chats anteriores. |
 | W2 | El cliente escribe "Hola, ¿tienen porcelanato tipo madera?" | El cliente ve "leído" y "escribiendo…", y recibe fotos del catálogo y la respuesta. |
 | W2b | El cliente toca "Responder" sobre una de las fotos (no la última) y pregunta "¿y este en otro tamaño?" | El bot habla de ese producto. En el panel, el mensaje muestra la foto citada; al tocarla, lleva a la foto. |
+| W2c | El cliente reacciona con ❤️ a una de las fotos y después la quita | En el panel aparece el ❤️ bajo esa foto y desaparece al quitarla. El bot no responde a la reacción. |
 | W3 | El cliente manda una foto de un piso | El bot comenta lo que ve y busca algo parecido. |
 | W4 | El cliente manda una nota de voz | El bot responde a lo que dijo; en el panel se ve transcrita y se puede escuchar. |
 | W5 | El cliente manda un video corto y un PDF | El bot comenta el video; del PDF ofrece un asesor. En el panel se abren los dos. |
@@ -44,6 +45,7 @@ detalle está en `zc logs worker` y en el panel (mensaje con "No se envió").
 | W12 | ⏱ El cliente no responde | A las ~20 h el bot manda el seguimiento; pasadas 24 h sale la plantilla aprobada. |
 | W13 | ⏱ Pasadas 24 h, el asesor intenta escribir | El panel ofrece solo plantillas; la plantilla llega. |
 | W14 | Probar el aviso de desconexión: en Meta Business, quitar y volver a dar acceso a la app | Franja roja en el panel y correo; al volver a conectar, desaparece. |
+| W15 | Revisar la sección WhatsApp del panel al día siguiente de conectar | El número muestra su calidad (de la revisión diaria). El límite de conversaciones y el estado de las plantillas aparecen recién cuando Meta avisa un cambio (por ejemplo, al aprobar una plantilla nueva). |
 
 ## 2. Messenger e Instagram
 

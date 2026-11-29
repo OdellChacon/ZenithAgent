@@ -432,6 +432,12 @@ a { color: var(--accent); }
 .msg .quote-text span { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .msg .quote img { flex: none; width: 52px; max-width: none; height: auto; min-height: 44px; object-fit: cover; border-radius: 0; }
 .msg.flash { animation: msg-flash 1.4s ease-out; }
+/* Reacción del cliente, como en WhatsApp: una pastilla con el emoji colgando del borde inferior. */
+.msg:has(> .reaction) { position: relative; margin-bottom: 14px; }
+.msg > .reaction { position: absolute; bottom: -13px; left: 10px; min-width: 26px; height: 24px; padding: 0 6px; display: grid; place-items: center;
+                   font-size: 14px; line-height: 1; border-radius: 999px; background: var(--panel-solid); border: 1px solid var(--line);
+                   box-shadow: var(--shadow-sm); }
+.msg.out > .reaction { left: auto; right: 10px; }
 @keyframes msg-flash { 0%, 30% { box-shadow: 0 0 0 3px var(--accent-glow); } 100% { box-shadow: none; } }
 .file-link { display: inline-flex; gap: 8px; align-items: center; padding: 9px 12px; border-radius: 11px; background: var(--accent-soft); color: var(--accent); text-decoration: none; font-weight: 600; font-size: 13.5px; max-width: 260px; }
 .file-link svg { width: 18px; height: 18px; flex: none; }
@@ -499,14 +505,31 @@ button.chip.tag.on .muted { color: inherit; opacity: .8; }
 
 /* ------------------------------------------------------------------ canales */
 .channel-alerts { display: grid; gap: 6px; padding: 10px 16px 0; }
-.channel-alert { padding: 9px 13px; border-radius: 11px; background: var(--warn-soft); color: var(--warn); font-size: 13.5px; }
-.channel-alert.down { background: var(--hot-soft); color: var(--hot); }
+/* Avisos de WhatsApp: título en el color del aviso, el resto en el color normal del texto. */
+.channel-alert { display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: 12px; font-size: 13.5px; line-height: 1.45;
+                 background: var(--warn-soft); color: var(--ink); border: 1px solid color-mix(in oklch, var(--warn) 25%, transparent); }
+.channel-alert.urgent { background: var(--hot-soft); border-color: color-mix(in oklch, var(--hot) 30%, transparent); }
+.channel-alert.info { background: var(--raise); border-color: var(--line); }
+.channel-alert-icon { flex: none; width: 18px; height: 18px; margin-top: 1px; color: var(--warn); }
+.channel-alert.urgent .channel-alert-icon, .channel-alert.urgent .channel-alert-title { color: var(--hot); }
+.channel-alert.warn .channel-alert-title { color: var(--warn); }
+.channel-alert.info .channel-alert-icon { color: var(--muted); }
+.channel-alert-body { display: grid; gap: 2px; min-width: 0; }
+.channel-alert-title { font-weight: 700; }
+.channel-alert-todo b { font-weight: 700; }
 .channels-page { overflow-y: auto; padding: 24px 16px; display: grid; gap: 14px; align-content: start; max-width: 780px; width: 100%; margin: 0 auto; }
 .channels-page h2 { margin: 0; font-size: 22px; letter-spacing: -.02em; display: flex; align-items: center; gap: 10px; }
 .channel-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .channel-card, .connect-box { padding: 14px 16px; display: grid; gap: 8px; }
 .connect-box p, .channel-card .notice, .connect-result .notice { margin: 0; }
 .connect-box .btn { justify-self: start; }
+.templates-box { padding: 14px 16px; display: grid; gap: 6px; margin-top: 12px; }
+.templates-box > p { margin: 0; }
+.template-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 6px; }
+.template-list li { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 6px 0; border-top: 1px solid var(--line); }
+.template-list li > span:first-child { flex: 1; min-width: 160px; }
+.template-list code { font-size: 13px; }
+.template-list .template-reason { flex-basis: 100%; }
 .connect-result { display: grid; gap: 6px; }
 .ok-text { color: var(--ok); margin: 0; }
 

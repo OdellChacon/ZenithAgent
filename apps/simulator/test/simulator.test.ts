@@ -43,6 +43,44 @@ describe('simulador: papel de cliente', () => {
     expect(parseMetaMessagingWebhook(JSON.parse(sent[1]!.body))[0]).toMatchObject({ text: '¿Y ese?', replyTo: { externalMessageId: 'm_BOT1' } });
   });
 
+  it('el cliente reacciona a un mensaje y la quita, en WhatsApp y Messenger', async () => {
+    const { app, sent } = setup();
+    await app.inject({ method: 'POST', url: '/api/react', payload: { from: '584141234567', name: 'Ana', messageId: 'wamid.BOT1', emoji: '❤️' } });
+    await app.inject({ method: 'POST', url: '/api/react', payload: { from: '584141234567', name: 'Ana', messageId: 'wamid.BOT1' } });
+    expect(parseWhatsAppWebhook(JSON.parse(sent[0]!.body))[0]).toMatchObject({ kind: 'reaction', reaction: { externalMessageId: 'wamid.BOT1', emoji: '❤️' } });
+    expect(parseWhatsAppWebhook(JSON.parse(sent[1]!.body))[0]!.reaction).toEqual({ externalMessageId: 'wamid.BOT1', emoji: null });
+    await app.inject({ method: 'POST', url: '/api/react', payload: { from: '24680135791', name: 'Laura', messageId: 'm_BOT1', emoji: '👍', channel: 'messenger' } });
+    expect(parseMetaMessagingWebhook(JSON.parse(sent[2]!.body))[0]).toMatchObject({ kind: 'reaction', reaction: { externalMessageId: 'm_BOT1', emoji: '👍' } });
+  });
+
+  it('simula avisos de Meta: estado de plantilla, límite y calidad del número', async () => {
+    const { app, sent } = setup();
+    const post = (payload: object) => app.inject({ method: 'POST', url: '/api/sim/meta-event', payload });
+    expect((await post({ kind: 'template', wabaId: '100000000000999', name: 'seguimiento_consulta', event: 'PAUSED' })).statusCode).toBe(200);
+    expect(parseWhatsAppWebhook(JSON.parse(sent[0]!.body))[0]).toMatchObject({
+      kind: 'template',
+      channelExternalAccountId: '100000000000999',
+      template: { name: 'seguimiento_consulta', language: 'es', event: 'PAUSED' },
+    });
+    await post({ kind: 'limit', wabaId: '100000000000999', limit: 'TIER_10K' });
+    expect(parseWhatsAppWebhook(JSON.parse(sent[1]!.body))[0]!.account).toMatchObject({ type: 'limit', limit: 'TIER_10K' });
+    await post({ kind: 'quality', rating: 'RED' });
+    const viaSim: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const res = await app.inject({
+        method: (init?.method ?? 'GET') as 'GET' | 'POST',
+        url: url.pathname + url.search,
+        headers: Object.fromEntries(Object.entries((init?.headers as Record<string, string>) ?? {})),
+        ...(init?.body ? { payload: String(init.body) } : {}),
+      });
+      return new Response(res.body, { status: res.statusCode, headers: { 'content-type': 'application/json' } });
+    };
+    const graph = { graphApiVersion: 'v27.0', graphBaseUrl: 'http://localhost:4010', fetch: viaSim };
+    const { accessToken } = await exchangeSignupCode(graph, { appId: 'simulador', appSecret: 's', code: 'simulador' });
+    expect((await getPhoneInfo(graph, accessToken, PHONE)).qualityRating).toBe('RED');
+    expect((await post({ kind: 'template', wabaId: 'abc', name: 'x', event: 'PAUSED' })).statusCode).toBe(400);
+  });
+
   it('valida lo que escribe el navegador', async () => {
     const { app, gateway } = setup();
     expect((await app.inject({ method: 'POST', url: '/api/send', payload: { from: 'abc', name: 'Ana', text: 'Hola' } })).statusCode).toBe(400);

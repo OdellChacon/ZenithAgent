@@ -186,6 +186,11 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
         {m.direction === 'out' && m.delivery && <Ticks state={m.delivery} />}
         {m.direction === 'out' && (m.delivery === 'failed' || m.delivery === 'blocked_window') && <span>{DELIVERY_LABELS[m.delivery]}</span>}
       </span>
+      {m.reaction && !m.deletedAt && (
+        <span className="reaction" title={`El cliente reaccionó con ${m.reaction}`} aria-label={`Reacción del cliente: ${m.reaction}`}>
+          {m.reaction}
+        </span>
+      )}
     </motion.div>
   );
 }

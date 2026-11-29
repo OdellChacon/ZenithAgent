@@ -261,6 +261,26 @@ describe.skipIf(!hasDb)('seguimiento automático', () => {
     expect((await run(49)).sent.filter((s) => s.conversationId === conv).map((s) => s.step)).toEqual([2]);
   });
 
+  it('si Meta pausó la plantilla, el paso 2 espera; cuando vuelve a estar activa, sale', async () => {
+    const conv = await chat('584140001014', 'Busco grama artificial', 'Tenemos grama de 30 y 40 mm, ¿para qué espacio sería?');
+    await run(30, {}); // la ventana ya cerró: el paso 1 se salta
+    const tpl = (await owner.query<{ name: string; language: string }>(
+      `SELECT settings->'followups'->'template'->>'name' AS name, settings->'followups'->'template'->>'language' AS language FROM tenants WHERE id = $1`,
+      [t.tenantId],
+    )).rows[0]!;
+    const setStatus = (event: string, minutesAgo: number) =>
+      owner.query(
+        `INSERT INTO whatsapp_template_status (tenant_id, waba_id, name, language, event, updated_at) VALUES ($1, 'WABA-F', $2, $3, $4, now() - make_interval(mins => $5))
+         ON CONFLICT (tenant_id, waba_id, name, language) DO UPDATE SET event = EXCLUDED.event, updated_at = EXCLUDED.updated_at`,
+        [t.tenantId, tpl.name, tpl.language, event, minutesAgo],
+      );
+    await setStatus('PAUSED', 10);
+    expect((await run(49)).sent.filter((s) => s.conversationId === conv)).toEqual([]);
+    await setStatus('REINSTATED', 1);
+    expect((await run(50)).sent.filter((s) => s.conversationId === conv).map((s) => s.step)).toEqual([2]);
+    await owner.query('DELETE FROM whatsapp_template_status WHERE tenant_id = $1', [t.tenantId]);
+  });
+
   it('no escribe a quien pidió que no le escriban, ni a conversaciones con un asesor', async () => {
     // El cliente pide que no le escriban: el bot usa la herramienta y queda anotado en el contacto.
     const msg = await customerSays('584140001005', 'Por favor no me manden más mensajes');

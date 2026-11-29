@@ -33,6 +33,20 @@ describe('parseMetaMessagingWebhook', () => {
     });
   });
 
+  it('traduce reacciones del cliente (y quitarlas); las de la página se ignoran', () => {
+    const [love] = parseMetaMessagingWebhook(
+      webhook('instagram', PAGE, [event({ reaction: { mid: 'm_foto', action: 'react', reaction: 'love', emoji: '❤️' } })]),
+    );
+    expect(love).toMatchObject({ kind: 'reaction', from: { externalUserId: PSID }, reaction: { externalMessageId: 'm_foto', emoji: '❤️' } });
+    // Sin emoji pero con nombre: se traduce.
+    const [like] = parseMetaMessagingWebhook(webhook('page', PAGE, [event({ reaction: { mid: 'm_foto', action: 'react', reaction: 'like' } })]));
+    expect(like!.reaction).toEqual({ externalMessageId: 'm_foto', emoji: '👍' });
+    const [off] = parseMetaMessagingWebhook(webhook('page', PAGE, [event({ reaction: { mid: 'm_foto', action: 'unreact' } })]));
+    expect(off!.reaction).toEqual({ externalMessageId: 'm_foto', emoji: null });
+    expect(love!.externalEventId).not.toBe(off!.externalEventId);
+    expect(parseMetaMessagingWebhook(webhook('page', PAGE, [{ ...event({ reaction: { mid: 'm_1', action: 'react', emoji: '👍' } }), sender: { id: PAGE } }]))).toEqual([]);
+  });
+
   it('guarda qué mensaje cita el cliente; responder a una historia de Instagram (sin mid) no cuenta', () => {
     const [cited] = parseMetaMessagingWebhook(webhook('page', PAGE, [event({ message: { mid: 'm_2', text: '¿Y ese?', reply_to: { mid: 'm_foto' } } })]));
     expect(cited).toMatchObject({ kind: 'message', text: '¿Y ese?', replyTo: { externalMessageId: 'm_foto' } });
