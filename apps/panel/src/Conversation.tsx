@@ -180,6 +180,13 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
       ) : (
         <p>{m.body}</p>
       )}
+      {m.options && !m.deletedAt && (
+        <div className="msg-options" aria-label="Opciones que el cliente puede tocar">
+          {m.options.map((o) => (
+            <span key={o}>{o}</span>
+          ))}
+        </div>
+      )}
       <span className="meta" title={m.direction === 'out' && m.delivery ? (DELIVERY_LABELS[m.delivery] ?? m.delivery) : undefined}>
         {m.editedAt && !m.deletedAt && <span>editado ·</span>}
         {clock(m.at)}
@@ -415,7 +422,7 @@ export function Conversation({
             <b>{data.contact.name}</b>
             <span className="muted small">
               {CHANNEL_LABELS[data.channel] ?? data.channel}
-              {data.contact.phone ? ` · +${data.contact.phone}` : ''}
+              {data.contact.phone ? ` · +${data.contact.phone}` : data.contact.username ? ` · @${data.contact.username}` : ''}
             </span>
           </div>
         </div>

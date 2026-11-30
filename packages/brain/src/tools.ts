@@ -109,7 +109,12 @@ export interface ToolEffects {
   seen?: Map<string, { id: string; hasPhoto: boolean }>;
   /** Catálogos a enviar antes del texto, en orden. */
   catalogs?: { catalogId: string; title: string }[];
+  /** Opciones para tocar debajo del último mensaje (botones o lista en WhatsApp). */
+  options?: string[];
 }
+
+/** Opciones para tocar: de 2 a 10, de hasta 20 caracteres (lo que admiten WhatsApp, Messenger e Instagram). */
+export const OPTIONS_LIMITS = { min: 2, max: 10, title: 20 };
 
 // --------------------------------------------------------------------- definiciones
 
@@ -200,6 +205,23 @@ export const TOOL_DEFINITIONS: Anthropic.Beta.BetaTool[] = [
         },
       },
       required: ['motivo', 'resumen'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ofrecer_opciones',
+    description:
+      'Muestra debajo de tu mensaje botones para que el cliente elija tocando, en vez de escribir. Úsala cuando le hagas una pregunta ' +
+      'con pocas respuestas claras: el tipo de espacio (Baño, Cocina, Sala…), piso o pared, interior o exterior, o "Ver fotos" / ' +
+      '"Hablar con un asesor". De 2 a 10 opciones, cortas (hasta 20 caracteres). Tu mensaje termina con la pregunta y no repite las ' +
+      'opciones en una lista: el cliente las ve como botones. No la uses en el mismo turno en que derivas a un asesor.',
+    strict: true,
+    input_schema: {
+      type: 'object',
+      properties: {
+        opciones: { type: 'array', items: { type: 'string' }, description: 'De 2 a 10 opciones, de hasta 20 caracteres cada una.' },
+      },
+      required: ['opciones'],
       additionalProperties: false,
     },
   },
@@ -597,6 +619,21 @@ export async function runTool(name: string, input: unknown, ctx: ToolContext, ef
       if (!parsed.success) return error('Indique motivo y resumen');
       effects.handoff = { reason: parsed.data.motivo, summary: parsed.data.resumen };
       return json({ ok: true, indicacion: 'Un asesor continuará la conversación. Despídase con amabilidad.' });
+    }
+
+    case 'ofrecer_opciones': {
+      const raw = (input as { opciones?: unknown }).opciones;
+      const list = Array.isArray(raw) ? raw.filter((o): o is string => typeof o === 'string').map((o) => o.trim().replace(/\s+/g, ' ')).filter(Boolean) : [];
+      const unique = [...new Map(list.map((o) => [o.toLowerCase(), o])).values()];
+      if (unique.length < OPTIONS_LIMITS.min) return error('Da al menos 2 opciones distintas');
+      if (unique.length > OPTIONS_LIMITS.max) return error(`Máximo ${OPTIONS_LIMITS.max} opciones`);
+      const long = unique.find((o) => o.length > OPTIONS_LIMITS.title);
+      if (long) return error(`"${long}" es muy larga: cada opción tiene como máximo ${OPTIONS_LIMITS.title} caracteres`);
+      effects.options = unique;
+      return json({
+        ok: true,
+        indicacion: 'Las opciones aparecen como botones debajo de tu mensaje. Termina con la pregunta y no las repitas en el texto.',
+      });
     }
 
     case 'no_escribir_mas': {

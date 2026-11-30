@@ -13,7 +13,10 @@ import {
   WhatsAppOnboardingError,
   listWhatsAppTemplates,
   renderTemplateBody,
+  createWhatsAppTemplate,
+  uploadTemplateSample,
   type ApprovedTemplate,
+  type NewTemplate,
   WHATSAPP_AUDIO_MIME_TYPES,
   WHATSAPP_DOCUMENT_MIME_TYPES,
   WHATSAPP_MAX_AUDIO_BYTES,
@@ -266,7 +269,9 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
       `SELECT c.id, c.mode, c.status, c.assigned_user_id, u.name AS assigned_name, c.last_inbound_at, c.window_expires_at, c.agent_active_at,
               ct.id AS contact_id, ct.name AS contact_name, ct.phone AS contact_phone, ct.tags AS contact_tags, ca.channel,
               (SELECT ci.external_user_id FROM contact_identities ci
-                WHERE ci.contact_id = c.contact_id AND ci.channel = ca.channel LIMIT 1) AS recipient
+                WHERE ci.contact_id = c.contact_id AND ci.channel = ca.channel LIMIT 1) AS recipient,
+              (SELECT ci.profile->>'username' FROM contact_identities ci
+                WHERE ci.contact_id = c.contact_id AND ci.profile ? 'username' LIMIT 1) AS contact_username
          FROM conversations c
          JOIN contacts ct ON ct.id = c.contact_id
          JOIN channel_accounts ca ON ca.id = c.channel_account_id
@@ -290,6 +295,7 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           contact_tags: string[];
           channel: Channel;
           recipient: string | null;
+          contact_username: string | null;
         }
       | undefined;
   }
@@ -331,7 +337,14 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
       mode: conv.mode,
       status: conv.status,
       channel: conv.channel,
-      contact: { id: conv.contact_id, name: conv.contact_name ?? 'Cliente sin nombre', phone: conv.contact_phone, tags: conv.contact_tags },
+      contact: {
+        id: conv.contact_id,
+        name: conv.contact_name ?? 'Cliente sin nombre',
+        phone: conv.contact_phone,
+        /** Nombre de usuario de WhatsApp, si el cliente lo usa (puede no compartir su número). */
+        username: conv.contact_username ?? null,
+        tags: conv.contact_tags,
+      },
       assignedTo: conv.assigned_user_id ? { id: conv.assigned_user_id, name: conv.assigned_name } : null,
       /** Cuándo escribió por última vez un asesor desde la app de WhatsApp Business. */
       agentPhoneAt: conv.agent_active_at,
@@ -358,6 +371,8 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
         deletedAt: m.deleted_at,
         // 1 = mensaje de seguimiento del bot; 2 = plantilla de seguimiento.
         followup: Array.isArray(m.attachments) ? (m.attachments[0]?.followup ?? null) : null,
+        // Opciones para tocar que el bot puso debajo del mensaje (botones o lista).
+        options: Array.isArray(m.attachments) && Array.isArray(m.attachments[0]?.options) ? (m.attachments[0].options as string[]) : null,
         // Reacción del cliente a este mensaje (emoji), si la dejó.
         reaction: m.customer_reaction ?? null,
         // Mensaje que citó el cliente al responder (p. ej. una foto del bot).
@@ -382,7 +397,8 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     if (!a) return null;
     const name = typeof a.filename === 'string' ? a.filename : null;
     const mimeType = typeof a.mimeType === 'string' ? a.mimeType : null;
-    if (typeof a.fileId === 'string') return { url: `/api/v1/files/${a.fileId}`, name, mimeType, mediaType: type };
+    // mediaType en el adjunto: la foto del encabezado de una plantilla (el mensaje es "template").
+    if (typeof a.fileId === 'string') return { url: `/api/v1/files/${a.fileId}`, name, mimeType, mediaType: typeof a.mediaType === 'string' ? a.mediaType : type };
     if (typeof a.catalogId === 'string') return { url: `/api/v1/catalogs/${a.catalogId}/file`, name, mimeType, mediaType: type };
     if ((typeof a.externalMediaId === 'string' && a.externalMediaId) || typeof a.url === 'string') {
       return { url: `/api/v1/messages/${messageId}/media`, name, mimeType, mediaType: typeof a.type === 'string' ? a.type : type };
@@ -554,11 +570,40 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     })
     .strict();
 
+  /**
+   * El asesor manda una plantilla aprobada. Si la plantilla lleva foto en el encabezado, se
+   * manda como multipart: los datos en el campo "template" (JSON) y la foto (JPG o PNG) aparte.
+   */
   app.post<{ Params: { id: string } }>('/api/v1/conversations/:id/templates', async (req, reply) => {
     if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Conversación no encontrada');
-    const parsed = templateSendSchema.safeParse(req.body);
+    let input: unknown = req.body;
+    let image: { data: Buffer; filename: string } | null = null;
+    if (req.isMultipart()) {
+      let raw: string | undefined;
+      try {
+        for await (const part of req.parts()) {
+          if (part.type === 'file') image = { data: await part.toBuffer(), filename: part.filename };
+          else if (part.fieldname === 'template' && typeof part.value === 'string') raw = part.value;
+        }
+      } catch (e) {
+        if ((e as { code?: string }).code === 'FST_REQ_FILE_TOO_LARGE') return err(reply, 413, 'file_too_large', 'La foto supera los 5 MB');
+        return err(reply, 400, 'invalid_input', 'No se pudo leer la foto');
+      }
+      try {
+        input = JSON.parse(raw ?? '');
+      } catch {
+        return err(reply, 400, 'invalid_input', 'Faltan los datos de la plantilla');
+      }
+    }
+    const parsed = templateSendSchema.safeParse(input);
     if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
     const v = parsed.data;
+    // La foto del encabezado: WhatsApp acepta JPG o PNG de hasta 5 MB.
+    const sniffedImage = image ? sniffFile(image.data, image.filename) : null;
+    if (image && (!sniffedImage || !['image/jpeg', 'image/png'].includes(sniffedImage.mimeType))) {
+      return err(reply, 415, 'unsupported_file', 'La foto del encabezado debe ser JPG o PNG');
+    }
+    if (image && image.data.length > 5 * 1024 * 1024) return err(reply, 413, 'file_too_large', 'La foto supera los 5 MB');
     const u = user(req);
     const clientId = v.clientId ?? randomUUID();
     const result = await tenant(req, async (c) => {
@@ -571,16 +616,29 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
       const tpl = list.find((t) => t.name === v.name && t.language === v.language);
       if (!tpl) return { error: 'unknown_template' as const };
       if (v.params.length !== tpl.params) return { error: 'bad_params' as const, expected: tpl.params };
+      if (tpl.headerImage && !image) return { error: 'needs_image' as const };
 
       const key = outboundIdempotencyKey(conv.id, clientId, `agent-template:${u.userId}`);
       const existing = await findOutboundByKey(c, key);
       if (existing.rows[0]) return { id: existing.rows[0].id, duplicate: true };
 
-      const body = renderTemplateBody(tpl.body, v.params);
+      let headerFileId: string | null = null;
+      if (tpl.headerImage && image && sniffedImage) {
+        const file = await c.query<{ id: string }>(
+          `INSERT INTO message_files (tenant_id, conversation_id, uploaded_by, media_type, mime_type, filename, bytes, sha256, data)
+           VALUES ($1, $2, $3, 'image', $4, $5, $6, $7, $8) RETURNING id`,
+          [u.tenantId, conv.id, u.userId, sniffedImage.mimeType, sniffedImage.filename, image.data.length, createHash('sha256').update(image.data).digest('hex'), image.data],
+        );
+        headerFileId = file.rows[0]!.id;
+      }
+      const body = [tpl.header, renderTemplateBody(tpl.body, v.params)].filter(Boolean).join('\n\n');
+      const attachments = headerFileId
+        ? [{ fileId: headerFileId, filename: sniffedImage!.filename, mimeType: sniffedImage!.mimeType, mediaType: 'image', template: tpl.name }]
+        : [];
       const message = await c.query<{ id: string }>(
-        `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, sent_by_user_id)
-         VALUES ($1, $2, 'out', 'agent', 'template', $3, $4) RETURNING id`,
-        [u.tenantId, conv.id, body, u.userId],
+        `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, attachments, sent_by_user_id)
+         VALUES ($1, $2, 'out', 'agent', 'template', $3, $4, $5) RETURNING id`,
+        [u.tenantId, conv.id, body, JSON.stringify(attachments), u.userId],
       );
       const outbound = await c.query<{ id: string }>(
         `INSERT INTO outbound_messages (tenant_id, conversation_id, message_id, idempotency_key, channel, payload)
@@ -591,7 +649,15 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           message.rows[0]!.id,
           key,
           conv.channel,
-          JSON.stringify({ kind: 'template', name: tpl.name, language: tpl.language, bodyParams: v.params, to: conv.recipient, author: 'agent' }),
+          JSON.stringify({
+            kind: 'template',
+            name: tpl.name,
+            language: tpl.language,
+            bodyParams: v.params,
+            ...(headerFileId ? { headerFileId } : {}),
+            to: conv.recipient,
+            author: 'agent',
+          }),
         ],
       );
       await c.query('UPDATE conversations SET updated_at = now() WHERE id = $1', [conv.id]);
@@ -612,6 +678,8 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           return err(reply, 400, 'unknown_template', 'Esa plantilla no está aprobada para este número');
         case 'bad_params':
           return err(reply, 400, 'invalid_input', `La plantilla pide ${result.expected} ${result.expected === 1 ? 'dato' : 'datos'}`);
+        case 'needs_image':
+          return err(reply, 400, 'invalid_input', 'Esta plantilla lleva una foto arriba: elige la foto antes de enviarla');
       }
     }
     if (!result.duplicate) {
@@ -619,6 +687,142 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
       await deps.publish(u.tenantId, { type: 'message.new', conversationId: req.params.id, direction: 'out', author: 'agent' });
     }
     return { ok: true, outboundMessageId: result.id };
+  });
+
+  // ---------------------------------------------------------------- crear plantillas
+
+  /** "Recordatorio de cotización" → "recordatorio_de_cotizacion" (como pide Meta). */
+  const templateSlug = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[̀-ͯ]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 60);
+
+  const newTemplateSchema = z
+    .object({
+      name: z.string().trim().min(3, 'Ponle un nombre al mensaje (al menos 3 letras)').max(60, 'El nombre tiene como máximo 60 caracteres'),
+      category: z.enum(['MARKETING', 'UTILITY'], { message: 'Elige para qué es el mensaje' }),
+      language: z.string().regex(/^[a-z]{2,3}(_[A-Z]{2})?$/).default('es'),
+      header: z.discriminatedUnion('type', [
+        z.object({ type: z.literal('none') }),
+        z.object({ type: z.literal('text'), text: z.string().trim().min(1, 'Escribe el título').max(60, 'El título tiene como máximo 60 caracteres') }),
+        z.object({ type: z.literal('image') }),
+      ]),
+      body: z.string().trim().min(1, 'Escribe el mensaje').max(1024, 'El mensaje tiene como máximo 1024 caracteres'),
+      examples: z.array(z.string().trim().min(1, 'Completa el ejemplo de cada dato').max(200)).max(20),
+      footer: z.string().trim().max(60, 'La nota de abajo tiene como máximo 60 caracteres').optional(),
+      buttons: z.array(z.string().trim().min(1, 'Un botón está vacío').max(25, 'Cada botón tiene como máximo 25 caracteres')).max(10, 'Hasta 10 botones').default([]),
+    })
+    .superRefine((v, ctx) => {
+      const nums = [...v.body.matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1]));
+      const n = nums.length ? Math.max(...nums) : 0;
+      if (nums.length && new Set(nums).size !== n) {
+        ctx.addIssue({ code: 'custom', message: 'Los datos variables van en orden: {{1}}, {{2}}, {{3}}…, sin saltarse ninguno' });
+      }
+      if (v.examples.length !== n) ctx.addIssue({ code: 'custom', message: `Escribe un ejemplo para cada dato variable (${n})` });
+      if (/^\s*\{\{\s*\d+\s*\}\}|\{\{\s*\d+\s*\}\}[\s.!?]*$/.test(v.body)) {
+        ctx.addIssue({ code: 'custom', message: 'WhatsApp no acepta que el mensaje empiece o termine con un dato variable' });
+      }
+      if (new Set(v.buttons.map((b) => b.toLowerCase())).size !== v.buttons.length) ctx.addIssue({ code: 'custom', message: 'Hay dos botones iguales' });
+    });
+
+  /**
+   * Crea un mensaje predefinido (plantilla) y lo manda a revisión de WhatsApp. Solo el dueño o un
+   * administrador. Multipart: los datos en "template" (JSON) y, si lleva foto arriba, la foto de
+   * ejemplo. Queda "en revisión"; cuando WhatsApp la aprueba o rechaza, avisa por webhook.
+   */
+  app.post('/api/v1/whatsapp/templates', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede crear mensajes predefinidos');
+    const g = deps.graph;
+    if (!g) return err(reply, 503, 'unavailable', 'El servidor no tiene configurado el acceso a Meta.');
+    let raw: unknown = req.body;
+    let image: { data: Buffer; filename: string } | null = null;
+    if (req.isMultipart()) {
+      let json: string | undefined;
+      try {
+        for await (const part of req.parts()) {
+          if (part.type === 'file') image = { data: await part.toBuffer(), filename: part.filename };
+          else if (part.fieldname === 'template' && typeof part.value === 'string') json = part.value;
+        }
+        raw = JSON.parse(json ?? '');
+      } catch {
+        return err(reply, 400, 'invalid_input', 'No se pudieron leer los datos del mensaje');
+      }
+    }
+    const parsed = newTemplateSchema.safeParse(raw);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    const v = parsed.data;
+    const name = templateSlug(v.name);
+    if (!name) return err(reply, 400, 'invalid_input', 'El nombre tiene que tener letras o números');
+    let sample: { data: Buffer; mimeType: string; filename: string } | null = null;
+    if (v.header.type === 'image') {
+      const sniffed = image ? sniffFile(image.data, image.filename) : null;
+      if (!image || !sniffed || !['image/jpeg', 'image/png'].includes(sniffed.mimeType)) {
+        return err(reply, 400, 'invalid_input', 'Elige una foto de ejemplo (JPG o PNG) para la parte de arriba');
+      }
+      if (image.data.length > 5 * 1024 * 1024) return err(reply, 413, 'file_too_large', 'La foto supera los 5 MB');
+      sample = { data: image.data, mimeType: sniffed.mimeType, filename: sniffed.filename };
+    }
+
+    const acc = await tenant(req, async (c) =>
+      (
+        await c.query<{ id: string; waba_id: string | null; credentials_enc: Buffer | null }>(
+          `SELECT id, waba_id, credentials_enc FROM channel_accounts
+            WHERE channel = 'whatsapp' AND status = 'active' AND waba_id IS NOT NULL AND credentials_enc IS NOT NULL
+            ORDER BY connected_at LIMIT 1`,
+        )
+      ).rows[0],
+    );
+    if (!acc?.waba_id || !acc.credentials_enc) return err(reply, 409, 'no_account', 'Primero hay que conectar un número de WhatsApp');
+    let token = '';
+    try {
+      token = (JSON.parse(decryptCredentials(acc.credentials_enc, g.masterKey, acc.id)) as { accessToken?: string }).accessToken ?? '';
+    } catch {
+      token = '';
+    }
+    if (!token) return err(reply, 409, 'no_account', 'No se pudieron leer las credenciales del número: vuelva a conectarlo.');
+    const graph = { graphApiVersion: g.graphApiVersion, ...(g.graphBaseUrl ? { graphBaseUrl: g.graphBaseUrl } : {}), ...(g.fetch ? { fetch: g.fetch } : {}) };
+
+    let created: { id: string; status: string; category: string };
+    try {
+      let header: NewTemplate['header'];
+      if (v.header.type === 'text') header = { type: 'text', text: v.header.text };
+      if (v.header.type === 'image') {
+        const appId = deps.whatsappSignup?.appId;
+        if (!appId) return err(reply, 503, 'unavailable', 'Falta configurar la app de Meta en el servidor (META_APP_ID) para subir la foto.');
+        header = { type: 'image', handle: await uploadTemplateSample(graph, token, appId, sample!.data, sample!.mimeType, sample!.filename) };
+      }
+      created = await createWhatsAppTemplate(graph, token, acc.waba_id, {
+        name,
+        language: v.language,
+        category: v.category,
+        ...(header ? { header } : {}),
+        body: v.body,
+        examples: v.examples,
+        ...(v.footer ? { footer: v.footer } : {}),
+        buttons: v.buttons,
+      });
+    } catch (e) {
+      req.log.warn({ err: (e as Error).message }, 'Meta rechazó la plantilla nueva');
+      return err(reply, 502, 'meta_rejected', `WhatsApp no aceptó el mensaje: ${(e as Error).message}`);
+    }
+    // Queda en la lista como "en revisión" hasta que WhatsApp avise si la aprobó.
+    await tenant(req, (c) =>
+      c.query(
+        `INSERT INTO whatsapp_template_status (tenant_id, waba_id, name, language, event, category, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now())
+         ON CONFLICT (tenant_id, waba_id, name, language) DO UPDATE SET event = EXCLUDED.event, category = EXCLUDED.category, updated_at = now()`,
+        [u.tenantId, acc.waba_id, name, v.language, created.status.slice(0, 40) || 'PENDING', created.category.slice(0, 40)],
+      ),
+    );
+    templateCache.delete(acc.id);
+    req.log.info({ name, userId: u.userId }, 'plantilla enviada a revisión');
+    await deps.publish(u.tenantId, { type: 'channel.updated' });
+    return { ok: true, name, status: created.status };
   });
 
   // ---------------------------------------------------------------- archivos del asesor
@@ -1201,6 +1405,7 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
   const CONTACT_SUMMARY = `
     SELECT ct.id, ct.name, ct.phone, ct.tags, ct.opt_out_followups, ct.notes, ct.created_at,
            (SELECT array_agg(DISTINCT ci.channel::text) FROM contact_identities ci WHERE ci.contact_id = ct.id) AS channels,
+           (SELECT ci.profile->>'username' FROM contact_identities ci WHERE ci.contact_id = ct.id AND ci.profile ? 'username' LIMIT 1) AS username,
            lc.id AS conversation_id, lc.mode, lc.status, lc.assigned_user_id, lc.agent_active_at, lc.updated_at AS last_activity_at,
            (SELECT h.reason FROM handoffs h JOIN conversations c2 ON c2.id = h.conversation_id
              WHERE c2.contact_id = ct.id ORDER BY h.requested_at DESC LIMIT 1) AS last_handoff_reason,
@@ -1226,6 +1431,7 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     id: string;
     name: string | null;
     phone: string | null;
+    username: string | null;
     tags: string[];
     opt_out_followups: boolean;
     notes: string | null;
@@ -1247,6 +1453,7 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     id: r.id,
     name: r.name ?? 'Cliente sin nombre',
     phone: r.phone,
+    username: r.username,
     channels: r.channels ?? [],
     tags: r.tags,
     notes: r.notes,
@@ -1563,6 +1770,38 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
   const canManageTags = (req: FastifyRequest) => user(req).role !== 'agent';
   const tagParam = (raw: string) => tagSchema.safeParse(raw);
   const pgCode = (e: unknown) => (e as { code?: string })?.code;
+
+  // ---------------------------------------------------------------- privacidad
+
+  /** Plazos que se ofrecen en el panel (días). null: guardar sin límite. */
+  const RETENTION_CHOICES = [null, 180, 365, 730, 1095] as const;
+
+  app.get('/api/v1/settings/privacy', async (req) => {
+    const u = user(req);
+    const row = await tenant(req, async (c) =>
+      (await c.query<{ days: number | null; updated_at: Date }>('SELECT conversation_retention_days AS days, updated_at FROM privacy_settings WHERE tenant_id = $1', [u.tenantId])).rows[0],
+    );
+    return { retentionDays: row?.days ?? null, updatedAt: row?.updated_at?.toISOString() ?? null, canManage: u.role !== 'agent', choices: RETENTION_CHOICES };
+  });
+
+  app.put('/api/v1/settings/privacy', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede cambiar esto');
+    const parsed = z
+      .object({ retentionDays: z.union([z.null(), z.literal(180), z.literal(365), z.literal(730), z.literal(1095)], { message: 'Elige uno de los plazos' }) })
+      .strict()
+      .safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    await tenant(req, (c) =>
+      c.query(
+        `INSERT INTO privacy_settings (tenant_id, conversation_retention_days, updated_by, updated_at) VALUES ($1, $2, $3, now())
+         ON CONFLICT (tenant_id) DO UPDATE SET conversation_retention_days = EXCLUDED.conversation_retention_days, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+        [u.tenantId, parsed.data.retentionDays, u.userId],
+      ),
+    );
+    req.log.info({ userId: u.userId, retentionDays: parsed.data.retentionDays }, 'plazo de conversaciones cambiado');
+    return { ok: true, retentionDays: parsed.data.retentionDays };
+  });
 
   app.get('/api/v1/contact-tags', async (req) => {
     return tenant(req, async (c) => {
@@ -1889,8 +2128,8 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede borrar los datos de un cliente');
     if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Contacto no encontrado');
     const deleted = await tenant(req, async (c) => {
-      const identities = await c.query<{ channel: Channel; external_user_id: string; accounts: string[] }>(
-        `SELECT ci.channel, ci.external_user_id,
+      const identities = await c.query<{ channel: Channel; external_user_id: string; platform_user_id: string | null; accounts: string[] }>(
+        `SELECT ci.channel, ci.external_user_id, ci.platform_user_id,
                 ARRAY(SELECT ca.external_account_id FROM channel_accounts ca WHERE ca.channel = ci.channel) AS accounts
            FROM contact_identities ci WHERE ci.contact_id = $1`,
         [req.params.id],
@@ -1906,8 +2145,9 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           `DELETE FROM webhook_events
             WHERE channel = $1 AND channel_external_account_id = ANY($2::text[])
               AND (normalized->'from'->>'externalUserId' = $3 OR normalized->'to'->>'externalUserId' = $3
-                   OR normalized->'contact'->>'phone' = $3)`,
-          [ident.channel, ident.accounts, ident.external_user_id],
+                   OR normalized->'contact'->>'phone' = $3
+                   OR ($4::text IS NOT NULL AND (normalized->'from'->>'userId' = $4 OR normalized->'to'->>'userId' = $4)))`,
+          [ident.channel, ident.accounts, ident.external_user_id, ident.platform_user_id],
         );
         events += res.rowCount ?? 0;
       }

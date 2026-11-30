@@ -81,6 +81,73 @@ describe('simulador: papel de cliente', () => {
     expect((await post({ kind: 'template', wabaId: 'abc', name: 'x', event: 'PAUSED' })).statusCode).toBe(400);
   });
 
+  it('un cliente que oculta su número escribe con su id de usuario y se le responde por ese id', async () => {
+    const { app, sent } = setup();
+    const { userId } = (await app.inject({ method: 'POST', url: '/api/sim/username', payload: { from: '584141234567', username: 'ana.prueba' } })).json();
+    expect(userId).toMatch(/^VE\.[a-f0-9]{20}$/);
+    await app.inject({ method: 'POST', url: '/api/send', payload: { from: '584141234567', name: 'Ana', text: 'Hola' } });
+    const [event] = parseWhatsAppWebhook(JSON.parse(sent[0]!.body));
+    expect(event!.from).toEqual({ externalUserId: userId, userId, displayName: 'Ana', username: 'ana.prueba' });
+    // La respuesta del negocio por "recipient" llega al teléfono de ese cliente.
+    const reply = await app.inject({
+      method: 'POST',
+      url: `/v21.0/${PHONE}/messages`,
+      headers: { authorization: 'Bearer T' },
+      payload: { messaging_product: 'whatsapp', recipient_type: 'individual', recipient: userId, type: 'text', text: { body: 'Buenas' } },
+    });
+    expect(reply.json().contacts).toEqual([{ input: userId, user_id: userId }]);
+    const unknown = await app.inject({
+      method: 'POST',
+      url: `/v21.0/${PHONE}/messages`,
+      headers: { authorization: 'Bearer T' },
+      payload: { messaging_product: 'whatsapp', recipient: 'VE.desconocido', type: 'text', text: { body: 'x' } },
+    });
+    expect(unknown.json().error.code).toBe(131062);
+  });
+
+  it('acepta botones (hasta 3) y listas (hasta 10) con los límites de WhatsApp', async () => {
+    const { app } = setup();
+    const send = (interactive: object) =>
+      app.inject({ method: 'POST', url: `/v21.0/${PHONE}/messages`, headers: { authorization: 'Bearer T' }, payload: { messaging_product: 'whatsapp', to: '584141234567', type: 'interactive', interactive } });
+    const buttons = (titles: string[]) => ({ type: 'button', body: { text: '¿Para qué espacio?' }, action: { buttons: titles.map((title, i) => ({ type: 'reply', reply: { id: `o${i}`, title } })) } });
+    expect((await send(buttons(['Baño', 'Cocina']))).statusCode).toBe(200);
+    expect((await send(buttons(['a', 'b', 'c', 'd']))).statusCode).toBe(400);
+    expect((await send(buttons(['Un botón demasiado largo']))).statusCode).toBe(400);
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, title: `Opción ${i}` }));
+    expect((await send({ type: 'list', body: { text: 'Elija' }, action: { button: 'Ver opciones', sections: [{ rows: rows(10) }] } })).statusCode).toBe(200);
+    expect((await send({ type: 'list', body: { text: 'Elija' }, action: { button: 'Ver opciones', sections: [{ rows: rows(6) }, { rows: rows(5) }] } })).statusCode).toBe(400);
+  });
+
+  it('crea plantillas como Meta: subida de la foto de ejemplo, revisión y aprobación por webhook', async () => {
+    const { app, sent } = setup();
+    const auth = { authorization: 'Bearer T' };
+    const session = (await app.inject({ method: 'POST', url: '/v21.0/APP1/uploads?file_name=a.jpg&file_length=3&file_type=image/jpeg', headers: auth })).json().id;
+    const up = await app.inject({ method: 'POST', url: `/v21.0/${session}`, headers: { authorization: 'OAuth T', file_offset: '0', 'content-type': 'image/jpeg' }, payload: Buffer.from([1, 2, 3]) });
+    const handle = up.json().h;
+    expect(handle).toMatch(/^4::/);
+    const create = await app.inject({
+      method: 'POST',
+      url: '/v21.0/100000000000999/message_templates',
+      headers: auth,
+      payload: {
+        name: 'oferta_foto',
+        language: 'es',
+        category: 'MARKETING',
+        components: [
+          { type: 'HEADER', format: 'IMAGE', example: { header_handle: [handle] } },
+          { type: 'BODY', text: 'Hola {{1}}, mire esta oferta.', example: { body_text: [['Ana']] } },
+        ],
+      },
+    });
+    expect(create.json()).toMatchObject({ status: 'PENDING' });
+    // statusDelayMs 0: la aprobación llega enseguida por el webhook de plantillas.
+    await new Promise((r) => setTimeout(r, 20));
+    const approved = sent.map((s) => parseWhatsAppWebhook(JSON.parse(s.body))).flat().find((e) => e.kind === 'template');
+    expect(approved).toMatchObject({ template: { name: 'oferta_foto', event: 'APPROVED' } });
+    const list = (await app.inject({ method: 'GET', url: '/v21.0/100000000000999/message_templates', headers: auth })).json().data;
+    expect(list.find((t: { name: string }) => t.name === 'oferta_foto')).toMatchObject({ status: 'APPROVED', components: [{ type: 'HEADER', format: 'IMAGE' }, { type: 'BODY' }] });
+  });
+
   it('valida lo que escribe el navegador', async () => {
     const { app, gateway } = setup();
     expect((await app.inject({ method: 'POST', url: '/api/send', payload: { from: 'abc', name: 'Ana', text: 'Hola' } })).statusCode).toBe(400);

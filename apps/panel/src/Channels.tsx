@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, CHANNEL_LABELS, type ChannelStatus, type TemplateStatus } from './api';
 import { runEmbeddedSignup, type SignupConfig } from './signup';
+import { TemplateCreator } from './TemplateCreator';
 
 /** Id de cuenta ficticio para el simulador local (no hay cuenta de Meta real). */
 const SIMULATED_WABA_ID = '100000000000999';
@@ -70,6 +71,8 @@ function ChannelCard({ c }: { c: ChannelStatus }) {
 export function Channels({ tick }: { tick: number }) {
   const [items, setItems] = useState<ChannelStatus[] | null>(null);
   const [templates, setTemplates] = useState<TemplateStatus[]>([]);
+  const [creating, setCreating] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   const [cfg, setCfg] = useState<SignupConfig | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; text: string; warnings?: string[] } | null>(null);
@@ -83,7 +86,7 @@ export function Channels({ tick }: { tick: number }) {
         setTemplates(r.templates ?? []);
       })
       .catch((e: Error) => setError(e.message));
-  }, [tick]);
+  }, [tick, refresh]);
   useEffect(() => {
     api
       .signupConfig()
@@ -121,13 +124,21 @@ export function Channels({ tick }: { tick: number }) {
         ))}
       </ul>
 
-      {templates.length > 0 && (
+      {(templates.length > 0 || cfg?.canConnect) && (
         <div className="card templates-box">
-          <b>Mensajes predefinidos (plantillas)</b>
+          <div className="templates-head">
+            <b>Mensajes predefinidos (plantillas)</b>
+            {cfg?.canConnect && (
+              <button className="btn small" type="button" onClick={() => setCreating(true)}>
+                + Crear mensaje
+              </button>
+            )}
+          </div>
           <p className="muted small">
             Son textos que WhatsApp revisa y aprueba antes de usarlos. Sirven para el seguimiento automático y para escribir a un cliente que lleva
             más de 24 horas sin contestar. Aquí se ve lo último que avisó WhatsApp de cada uno.
           </p>
+          {templates.length === 0 && <p className="muted small">Todavía no hay avisos de WhatsApp sobre ningún mensaje.</p>}
           <ul className="template-list">
             {templates.map((t) => (
               <li key={`${t.name}-${t.language}`}>
@@ -145,6 +156,8 @@ export function Channels({ tick }: { tick: number }) {
           </ul>
         </div>
       )}
+
+      <TemplateCreator open={creating} onClose={() => setCreating(false)} onCreated={() => setRefresh((r) => r + 1)} />
 
       {cfg?.canConnect && (
         <div className="card connect-box">

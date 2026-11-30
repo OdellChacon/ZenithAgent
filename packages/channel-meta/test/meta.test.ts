@@ -5,6 +5,7 @@ import {
   MetaPayloadError,
   parseMetaMessagingWebhook,
   sendMetaAttachment,
+  sendMetaQuickReplies,
   sendMetaText,
   splitForMetaChannel,
   uploadMetaAttachment,
@@ -130,6 +131,17 @@ describe('envío por la Send API', () => {
     expect(url).toBe(`https://graph.facebook.com/v27.0/${PAGE}/messages`);
     expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer PAGE-TOKEN');
     expect(JSON.parse(String(init?.body))).toEqual({ recipient: { id: PSID }, messaging_type: 'RESPONSE', message: { text: 'Hola' } });
+  });
+
+  it('manda opciones como respuestas rápidas (hasta 13, títulos de 20 caracteres)', async () => {
+    const fetchMock = ok({ recipient_id: PSID, message_id: 'm_qr' });
+    const options = ['Baño', 'Cocina', 'Una opción con un nombre larguísimo', ...Array.from({ length: 12 }, (_, i) => `Op ${i}`)];
+    expect(await sendMetaQuickReplies(config(fetchMock, 'instagram'), PSID, '¿Para qué espacio es?', options)).toEqual({ ok: true, externalMessageId: 'm_qr' });
+    const message = JSON.parse(String(fetchMock.mock.calls[0]![1]?.body)).message;
+    expect(message.text).toBe('¿Para qué espacio es?');
+    expect(message.quick_replies).toHaveLength(13);
+    expect(message.quick_replies[0]).toEqual({ content_type: 'text', title: 'Baño', payload: 'opcion:1' });
+    expect(message.quick_replies[2].title).toHaveLength(20);
   });
 
   it('un asesor entre 24 h y 7 días responde con la etiqueta Human Agent', async () => {

@@ -1,6 +1,7 @@
 import { decryptCredentials, windowState, type Channel, type OutboundJobData } from '@zenith/core';
 import {
   sendWhatsAppImage,
+  sendWhatsAppInteractive,
   sendWhatsAppMedia,
   sendWhatsAppTemplate,
   sendWhatsAppText,
@@ -9,7 +10,15 @@ import {
   type SendResult,
   type WhatsAppSendConfig,
 } from '@zenith/channel-whatsapp';
-import { sendMetaAttachment, sendMetaText, uploadMetaAttachment, type MetaAttachmentType, type MetaSendConfig, type MetaSendProgress } from '@zenith/channel-meta';
+import {
+  sendMetaAttachment,
+  sendMetaQuickReplies,
+  sendMetaText,
+  uploadMetaAttachment,
+  type MetaAttachmentType,
+  type MetaSendConfig,
+  type MetaSendProgress,
+} from '@zenith/channel-meta';
 import { withTenant, type Pool } from '@zenith/db';
 
 export interface OutboundDeps {
@@ -34,7 +43,10 @@ type Author = 'bot' | 'agent';
 export type OutboundPayload =
   | { kind: 'text'; text: string; to: string; author: Author }
   | { kind: 'image'; productImageId: string; caption?: string; to: string; author: Author }
-  | { kind: 'template'; name: string; language: string; bodyParams: string[]; to: string; author: Author }
+  /** headerFileId: foto del encabezado (message_files) si la plantilla la lleva. */
+  | { kind: 'template'; name: string; language: string; bodyParams: string[]; headerFileId?: string; to: string; author: Author }
+  /** Texto con opciones para tocar (botones o lista en WhatsApp; respuestas rápidas en Meta). */
+  | { kind: 'options'; text: string; options: string[]; to: string; author: Author }
   /** Archivo que subió un asesor desde el panel (message_files). */
   | { kind: 'file'; fileId: string; caption?: string; to: string; author: Author }
   /** Catálogo de productos que el asesor arrastró al chat (catalogs). */
@@ -77,7 +89,8 @@ interface ChannelSender {
   upload(data: Buffer, mimeType: string, mediaType: 'image' | 'video' | 'document', filename: string): Promise<{ ok: true; id: string } | SendFailure>;
   text(to: string, text: string): Promise<SendResult>;
   media(to: string, m: { mediaType: 'image' | 'video' | 'document'; id: string; caption?: string; filename?: string }): Promise<SendResult>;
-  template(to: string, t: { name: string; language: string; bodyParams: string[] }): Promise<SendResult>;
+  template(to: string, t: { name: string; language: string; bodyParams: string[]; headerImageId?: string }): Promise<SendResult>;
+  options(to: string, text: string, options: string[]): Promise<SendResult>;
 }
 
 function whatsappSender(config: WhatsAppSendConfig): ChannelSender {
@@ -92,6 +105,8 @@ function whatsappSender(config: WhatsAppSendConfig): ChannelSender {
         ? sendWhatsAppImage(config, to, m.id, m.caption)
         : sendWhatsAppMedia(config, to, { type: m.mediaType, mediaId: m.id, ...(m.caption ? { caption: m.caption } : {}), ...(m.filename ? { filename: m.filename } : {}) }),
     template: (to, t) => sendWhatsAppTemplate(config, to, t),
+    options: (to, text, options) =>
+      sendWhatsAppInteractive(config, to, { body: text, options: options.map((title, i) => ({ id: `opcion:${i + 1}`, title })) }),
   };
 }
 
@@ -107,6 +122,7 @@ function metaSender(config: MetaSendConfig, humanAgent: boolean, progress: MetaS
     media: (to, m) =>
       sendMetaAttachment(config, to, { type: META_ATTACHMENT[m.mediaType], attachmentId: m.id, ...(m.caption ? { caption: m.caption } : {}) }, { humanAgent, progress }),
     template: async () => ({ ok: false, retryable: false, httpStatus: null, message: 'Las plantillas solo existen en WhatsApp' }),
+    options: (to, text, options) => sendMetaQuickReplies(config, to, text, options, { humanAgent, progress }),
   };
 }
 
@@ -457,7 +473,24 @@ export async function processOutboundMessage(
       });
     } else if (payload.kind === 'template') {
       const { name, language, bodyParams } = payload;
-      res = await sender.template(payload.to, { name, language, bodyParams });
+      // Foto del encabezado: se sube en cada envío (es una foto elegida para este cliente).
+      let headerImageId: string | undefined;
+      if (payload.headerFileId) {
+        const file = await withTenant(deps.pool, job.tenantId, async (client) =>
+          (await client.query<{ data: Buffer; mime_type: string; filename: string }>('SELECT data, mime_type, filename FROM message_files WHERE id = $1', [payload.headerFileId]))
+            .rows[0],
+        );
+        if (!file) {
+          await finish('failed', { error: 'la foto de la plantilla ya no existe' });
+          return { result: 'failed', reason: 'media_upload_failed' };
+        }
+        const upload = await sender.upload(file.data, file.mime_type, 'image', file.filename);
+        if (!upload.ok) return await mediaFailed({ ...upload, message: `subida de la foto de la plantilla: ${upload.message}` });
+        headerImageId = upload.id;
+      }
+      res = await sender.template(payload.to, { name, language, bodyParams, ...(headerImageId ? { headerImageId } : {}) });
+    } else if (payload.kind === 'options') {
+      res = await sender.options(payload.to, payload.text, payload.options);
     } else {
       res = await sender.text(payload.to, payload.text);
     }

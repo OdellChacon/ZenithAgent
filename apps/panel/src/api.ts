@@ -24,6 +24,8 @@ export interface MessageTemplate {
   body: string;
   params: number;
   header: string | null;
+  /** Lleva una foto arriba: el asesor la elige al enviarla. */
+  headerImage: boolean;
   footer: string | null;
   buttons: string[];
 }
@@ -70,6 +72,8 @@ export interface Message {
   followup: 1 | 2 | null;
   /** Reacción del cliente a este mensaje (emoji). */
   reaction: string | null;
+  /** Opciones para tocar que el bot puso debajo del mensaje. */
+  options: string[] | null;
   /** Mensaje que citó el cliente al responder; body null si se borró. */
   replyTo: {
     id: string;
@@ -87,7 +91,8 @@ export interface ConversationDetail {
   mode: 'bot' | 'human';
   status: string;
   channel: string;
-  contact: { id: string; name: string; phone: string | null; tags: string[] };
+  /** `username`: nombre de usuario de WhatsApp (el cliente puede no compartir su número). */
+  contact: { id: string; name: string; phone: string | null; username: string | null; tags: string[] };
   assignedTo: { id: string; name: string } | null;
   agentPhoneAt: string | null;
   window: { state: WindowState; expiresAt: string | null };
@@ -99,6 +104,7 @@ export interface ContactSummary {
   id: string;
   name: string;
   phone: string | null;
+  username: string | null;
   channels: string[];
   tags: string[];
   notes: string | null;
@@ -146,6 +152,17 @@ export interface ChannelStatus {
   /** Conversaciones por día que permite Meta. */
   messagingLimit: { limit: string; label: string; at: string | null } | null;
   connectedAt: string;
+}
+
+export interface NewTemplateInput {
+  name: string;
+  category: 'UTILITY' | 'MARKETING';
+  language: string;
+  header: { type: 'none' } | { type: 'text'; text: string } | { type: 'image' };
+  body: string;
+  examples: string[];
+  footer?: string;
+  buttons: string[];
 }
 
 /** Último estado que avisó Meta de una plantilla de WhatsApp. */
@@ -289,8 +306,14 @@ export const api = {
   get: (id: string) => request<ConversationDetail>('GET', `/conversations/${encodeURIComponent(id)}`),
   take: (id: string) => request<{ ok: true }>('POST', `/conversations/${encodeURIComponent(id)}/take`),
   templates: (id: string) => request<{ items: MessageTemplate[] }>('GET', `/conversations/${encodeURIComponent(id)}/templates`),
-  sendTemplate: (id: string, t: { name: string; language: string; params: string[]; clientId: string }) =>
-    request<{ ok: true }>('POST', `/conversations/${encodeURIComponent(id)}/templates`, t),
+  sendTemplate: (id: string, t: { name: string; language: string; params: string[]; clientId: string }, image?: File) => {
+    if (!image) return request<{ ok: true }>('POST', `/conversations/${encodeURIComponent(id)}/templates`, t);
+    // Con foto en el encabezado: multipart, los datos en "template" y la foto aparte.
+    const form = new FormData();
+    form.append('template', JSON.stringify(t));
+    form.append('file', image, image.name);
+    return upload<{ ok: true }>(`/conversations/${encodeURIComponent(id)}/templates`, form);
+  },
   send: (id: string, text: string, clientId: string) =>
     request<{ ok: true }>('POST', `/conversations/${encodeURIComponent(id)}/messages`, { text, clientId }),
   sendFile: (id: string, file: File, caption: string, clientId: string) => {
@@ -337,12 +360,21 @@ export const api = {
   },
   contact: (id: string) => request<ContactDetail>('GET', `/contacts/${encodeURIComponent(id)}`),
   channels: () => request<{ items: ChannelStatus[]; templates: TemplateStatus[] }>('GET', '/channels'),
+  /** Crea un mensaje predefinido (plantilla) y lo manda a revisión de WhatsApp. */
+  createTemplate: (t: NewTemplateInput, image?: File) => {
+    const form = new FormData();
+    form.append('template', JSON.stringify(t));
+    if (image) form.append('file', image, image.name);
+    return upload<{ ok: true; name: string; status: string }>('/whatsapp/templates', form);
+  },
   signupConfig: () => request<SignupConfig>('GET', '/channels/whatsapp/signup'),
   connectWhatsApp: (signup: SignupResult) =>
     request<{ ok: true; name: string | null; coexistence: boolean; warnings: string[] }>('POST', '/channels/whatsapp/connect', signup),
   contactTags: () => request<TagCatalog>('GET', '/contact-tags'),
   updateContact: (id: string, patch: ContactPatch) => request<{ ok: true; tags?: string[] }>('PATCH', `/contacts/${encodeURIComponent(id)}`, patch),
   deleteContact: (id: string) => request<{ ok: true }>('DELETE', `/contacts/${encodeURIComponent(id)}`),
+  privacy: () => request<{ retentionDays: number | null; updatedAt: string | null; canManage: boolean; choices: (number | null)[] }>('GET', '/settings/privacy'),
+  setRetention: (retentionDays: number | null) => request<{ ok: true }>('PUT', '/settings/privacy', { retentionDays }),
   createTag: (tag: { name: string; color?: TagColor; group?: string | null; description?: string | null }) =>
     request<{ ok: true; name: string }>('POST', '/contact-tags', tag),
   updateTag: (name: string, patch: { name?: string; color?: TagColor; group?: string | null; description?: string | null }) =>

@@ -151,7 +151,9 @@ export async function processInboundEvent(pool: Pool, webhookEventId: string): P
                   ? await applyEdit(client, account.tenantId, event)
                   : event.kind === 'reaction'
                     ? await applyReaction(client, account.tenantId, event)
-                    : await storeMessage(client, account.tenantId, account.channelAccountId, event);
+                    : event.kind === 'identity'
+                      ? await applyIdentityChange(client, account.tenantId, event)
+                      : await storeMessage(client, account.tenantId, account.channelAccountId, event);
       if (outcome.result === 'ignored') {
         await finishWebhookEvent(client, row.id, 'ignored', outcome.reason);
         return outcome;
@@ -279,12 +281,45 @@ async function applyReaction(client: PoolClient, tenantId: string, event: Parsed
         AND (m.reacted_at IS NULL OR m.reacted_at <= $4)
         AND m.conversation_id IN (
           SELECT c.id FROM conversations c JOIN contact_identities ci ON ci.contact_id = c.contact_id
-           WHERE ci.tenant_id = $1 AND ci.channel = $5 AND ci.external_user_id = $6)
+           WHERE ci.tenant_id = $1 AND ci.channel = $5 AND (ci.external_user_id = $6 OR ($7::text IS NOT NULL AND ci.platform_user_id = $7)))
       RETURNING m.conversation_id`,
-    [tenantId, r.externalMessageId, r.emoji, event.occurredAt, event.channel, event.from.externalUserId],
+    [tenantId, r.externalMessageId, r.emoji, event.occurredAt, event.channel, event.from.externalUserId, event.from.userId ?? null],
   );
   if (!rows[0]) return { result: 'ignored', reason: 'reacción a un mensaje que no está guardado' };
   return { result: 'edited', tenantId, conversationId: rows[0].conversation_id };
+}
+
+/**
+ * El cliente cambió de número o de id de usuario de WhatsApp. Se actualiza la misma identidad
+ * para que siga siendo la misma conversación y se le pueda seguir escribiendo.
+ */
+async function applyIdentityChange(client: PoolClient, tenantId: string, event: ParsedEvent): Promise<InboundOutcome> {
+  const change = event.identity;
+  const from = event.from;
+  if (!change || !from) throw new Error('Cambio de identidad sin datos');
+  const keys = [from.externalUserId, from.userId, change.previousUserId].filter((k): k is string => Boolean(k));
+  const { rows } = await client.query<{ id: string; contact_id: string; external_user_id: string }>(
+    `SELECT id, contact_id, external_user_id FROM contact_identities
+      WHERE tenant_id = $1 AND channel = $2 AND (external_user_id = ANY($3::text[]) OR platform_user_id = ANY($3::text[]))
+      LIMIT 1`,
+    [tenantId, event.channel, keys],
+  );
+  const identity = rows[0];
+  if (!identity) return { result: 'ignored', reason: 'cambio de identidad de un cliente que no está guardado' };
+  // Si se le escribía por su id de usuario, el nuevo id pasa a ser a quien se le escribe; si
+  // cambió de número, el número nuevo. Sin pisar la identidad de otro cliente.
+  const usedUserId = !/^\d+$/.test(identity.external_user_id);
+  const newExternal = change.newPhone ?? (usedUserId ? change.newUserId : undefined);
+  await client.query(
+    `UPDATE contact_identities SET platform_user_id = COALESCE($2, platform_user_id),
+            external_user_id = CASE WHEN $3::text IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM contact_identities o WHERE o.tenant_id = $4 AND o.channel = $5 AND o.external_user_id = $3 AND o.id <> $1)
+               THEN $3 ELSE external_user_id END
+      WHERE id = $1`,
+    [identity.id, change.newUserId ?? null, newExternal ?? null, tenantId, event.channel],
+  );
+  if (change.newPhone) await client.query('UPDATE contacts SET phone = $2, updated_at = now() WHERE id = $1', [identity.contact_id, change.newPhone]);
+  return { result: 'contact', tenantId, contactId: identity.contact_id };
 }
 
 /** "Casa de Pedro, Av. Libertador (7.7669, -72.2250)" — lo que ve el asesor y el bot. */
@@ -536,27 +571,38 @@ async function upsertContact(
   channel: ParsedEvent['channel'],
   from: NonNullable<ParsedEvent['from']>,
 ): Promise<string> {
-  const profile = JSON.stringify(from.displayName ? { name: from.displayName } : {});
+  const profile = JSON.stringify({ ...(from.displayName ? { name: from.displayName } : {}), ...(from.username ? { username: from.username } : {}) });
+  const userId = from.userId ?? null;
+  // El cliente puede llegar con teléfono o solo con su id de usuario de WhatsApp (nombre de
+  // usuario): se busca por cualquiera de los dos y se guarda el id para la próxima vez.
   const existing = await client.query<{ contact_id: string }>(
-    `UPDATE contact_identities SET profile = profile || $4::jsonb
-      WHERE tenant_id = $1 AND channel = $2 AND external_user_id = $3
+    `UPDATE contact_identities SET profile = profile || $4::jsonb, platform_user_id = COALESCE(platform_user_id, $5)
+      WHERE id = (SELECT id FROM contact_identities
+                   WHERE tenant_id = $1 AND channel = $2 AND (external_user_id = $3 OR ($5::text IS NOT NULL AND platform_user_id = $5))
+                   ORDER BY (external_user_id = $3) DESC LIMIT 1)
       RETURNING contact_id`,
-    [tenantId, channel, from.externalUserId, profile],
+    [tenantId, channel, from.externalUserId, profile, userId],
   );
-  if (existing.rows[0]) return existing.rows[0].contact_id;
+  if (existing.rows[0]) {
+    // Si el cliente vuelve a mostrar su número, queda en el contacto.
+    if (from.phone) {
+      await client.query('UPDATE contacts SET phone = $2 WHERE id = $1 AND phone IS NULL', [existing.rows[0].contact_id, from.phone]);
+    }
+    return existing.rows[0].contact_id;
+  }
 
   const contact = await client.query<{ id: string }>(
     'INSERT INTO contacts (tenant_id, name, phone) VALUES ($1, $2, $3) RETURNING id',
-    [tenantId, from.displayName ?? null, from.phone ?? null],
+    [tenantId, from.displayName ?? from.username ?? null, from.phone ?? null],
   );
   const newContactId = contact.rows[0]!.id;
 
   const identity = await client.query<{ contact_id: string }>(
-    `INSERT INTO contact_identities (tenant_id, contact_id, channel, external_user_id, profile)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO contact_identities (tenant_id, contact_id, channel, external_user_id, profile, platform_user_id)
+     VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (tenant_id, channel, external_user_id) DO UPDATE SET profile = contact_identities.profile
      RETURNING contact_id`,
-    [tenantId, newContactId, channel, from.externalUserId, profile],
+    [tenantId, newContactId, channel, from.externalUserId, profile, userId],
   );
   const contactId = identity.rows[0]!.contact_id;
   if (contactId !== newContactId) {

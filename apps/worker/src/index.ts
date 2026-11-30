@@ -27,6 +27,7 @@ import { runFollowups } from './followups.js';
 import { checkChannelTokens, notifyCredentials } from './channel-health.js';
 import { createLogMailer, createSmtpMailer } from './mailer.js';
 import { aiEnvShape, buildLlm } from './llm-provider.js';
+import { purgeExpiredConversations } from './retention.js';
 
 const env = z
   .object({
@@ -347,6 +348,15 @@ async function purgeTick() {
     if (deleted) log.info({ deleted, keepDays: WEBHOOK_EVENTS_KEEP_DAYS }, 'eventos de Meta viejos borrados');
   } catch (err) {
     log.error({ err: (err as Error).message }, 'falló la limpieza de eventos de Meta');
+  }
+  // Conversaciones vencidas según el plazo que configuró cada negocio (si lo hizo).
+  try {
+    for (const r of await purgeExpiredConversations(pool)) {
+      log.info(r, 'conversaciones vencidas borradas');
+      await publish(r.tenantId, { type: 'channel.updated' });
+    }
+  } catch (err) {
+    log.error({ err: (err as Error).message }, 'falló el borrado de conversaciones vencidas');
   }
 }
 const purgeTimer = setInterval(purgeTick, 60 * 60_000);

@@ -14,6 +14,10 @@ import {
   countTemplateParams,
   renderTemplateBody,
   toApprovedTemplate,
+  sendWhatsAppInteractive,
+  sendWhatsAppTemplate,
+  createWhatsAppTemplate,
+  uploadTemplateSample,
 } from '../src/index.js';
 import { accountUpdateWebhook, echoWebhook, historyWebhook, stateSyncWebhook, imageWebhook, PHONE_NUMBER_ID, statusWebhook, textWebhook } from './fixtures.js';
 
@@ -106,7 +110,7 @@ describe('parseWhatsAppWebhook', () => {
         externalMessageId: 'wamid.E1',
         kind: 'echo',
         occurredAt: new Date(1763632900 * 1000).toISOString(),
-        to: { externalUserId: '584141112233', phone: '584141112233' },
+        to: { externalUserId: '584141112233', phone: '584141112233', userId: 'VE.123' },
         text: 'Le paso la cotización',
       },
       expect.objectContaining({
@@ -131,14 +135,18 @@ describe('parseWhatsAppWebhook', () => {
           type: 'edit',
           edit: { original_message_id: 'wamid.E2', message: { type: 'text', text: { body: 'Son 12 cajas, no 10' } } },
         },
+        // Cliente con nombre de usuario: sin teléfono, se ubica por su id de usuario.
         { from: '584140000000', to_user_id: 'VE.123', id: 'wamid.E6', timestamp: '1763632905', type: 'text', text: { body: 'Hola' } },
+        { from: '584140000000', id: 'wamid.E7', timestamp: '1763632906', type: 'text', text: { body: 'Hola' } },
       ]),
     );
     expect(events.map((e) => [e.kind, e.edit ?? e.unsupportedType])).toEqual([
       ['edit', { originalExternalMessageId: 'wamid.E1', action: 'revoke', byBusiness: true }],
       ['edit', { originalExternalMessageId: 'wamid.E2', action: 'edit', byBusiness: true, text: 'Son 12 cajas, no 10' }],
+      ['echo', undefined],
       ['unsupported', 'echo_sin_destinatario'],
     ]);
+    expect(events[2]!.to).toEqual({ externalUserId: 'VE.123', userId: 'VE.123' });
     expect(events[0]!.externalEventId).toBe('echo:wamid.E4:revoke');
   });
 
@@ -512,9 +520,150 @@ describe('plantillas aprobadas', () => {
         category: 'utility',
         components: [{ type: 'HEADER', format: 'TEXT', text: 'Mora Mora' }, { type: 'BODY', text: 'Hola {{1}}' }, { type: 'FOOTER', text: 'Pie' }],
       }),
-    ).toEqual({ name: 'x', language: 'es', category: 'UTILITY', body: 'Hola {{1}}', params: 1, header: 'Mora Mora', footer: 'Pie', buttons: [] });
+    ).toEqual({ name: 'x', language: 'es', category: 'UTILITY', body: 'Hola {{1}}', params: 1, header: 'Mora Mora', headerImage: false, footer: 'Pie', buttons: [] });
     expect(toApprovedTemplate({ name: 'x', language: 'es', status: 'PENDING', components: [{ type: 'BODY', text: 'a' }] })).toBeNull();
     expect(toApprovedTemplate({ name: 'x', language: 'es', status: 'APPROVED', components: [{ type: 'HEADER', format: 'TEXT', text: 'Hola {{1}}' }, { type: 'BODY', text: 'a' }] })).toBeNull();
+    // Con foto arriba: se puede mandar (el asesor elige la foto); con video o documento, todavía no.
+    expect(toApprovedTemplate({ name: 'f', language: 'es', status: 'APPROVED', components: [{ type: 'HEADER', format: 'IMAGE' }, { type: 'BODY', text: 'Oferta' }] })).toMatchObject({
+      headerImage: true,
+      header: null,
+    });
+    expect(toApprovedTemplate({ name: 'v', language: 'es', status: 'APPROVED', components: [{ type: 'HEADER', format: 'VIDEO' }, { type: 'BODY', text: 'a' }] })).toBeNull();
+  });
+});
+
+describe('clientes con nombre de usuario (sin número visible)', () => {
+  const USER = 'VE.13491208655302741918';
+  const webhookWith = (msg: Record<string, unknown>, contact: Record<string, unknown>) => {
+    const payload = textWebhook();
+    const value = payload.entry[0]!.changes[0]!.value as { messages: Record<string, unknown>[]; contacts: Record<string, unknown>[] };
+    value.messages = [{ id: 'wamid.U1', timestamp: '1763632800', type: 'text', text: { body: 'Hola' }, ...msg }];
+    value.contacts = [contact];
+    return parseWhatsAppWebhook(payload);
+  };
+
+  it('sin teléfono, identifica al cliente por su id de usuario y guarda su usuario', () => {
+    const [e] = webhookWith({ from_user_id: USER }, { user_id: USER, profile: { name: 'Ana Pérez', username: 'ana.perez' } });
+    expect(e).toMatchObject({ kind: 'message', text: 'Hola', from: { externalUserId: USER, userId: USER, displayName: 'Ana Pérez', username: 'ana.perez' } });
+    expect(e!.from).not.toHaveProperty('phone');
+  });
+
+  it('con teléfono, sigue identificándolo por el teléfono y además guarda el id de usuario', () => {
+    const [e] = webhookWith({ from: '584141112233', from_user_id: USER }, { wa_id: '584141112233', user_id: USER, profile: { name: 'Ana' } });
+    expect(e!.from).toEqual({ externalUserId: '584141112233', phone: '584141112233', userId: USER, displayName: 'Ana' });
+  });
+
+  it('sin teléfono ni id de usuario no hay a quién atribuir el mensaje', () => {
+    expect(webhookWith({}, {})[0]).toMatchObject({ kind: 'unsupported', unsupportedType: 'sin_remitente' });
+  });
+
+  it('traduce el cambio de id de usuario y de número del cliente', () => {
+    const [changedId] = webhookWith({ from_user_id: 'VE.NUEVO1', type: 'system', system: { type: 'user_changed_user_id', user_id: 'VE.NUEVO1', previous_user_id: USER } }, { user_id: 'VE.NUEVO1' });
+    expect(changedId).toMatchObject({ kind: 'identity', identity: { newUserId: 'VE.NUEVO1', previousUserId: USER } });
+    const [changedPhone] = webhookWith({ from: '584141112233', type: 'system', system: { type: 'user_changed_number', wa_id: '584149998877' } }, { wa_id: '584141112233' });
+    expect(changedPhone).toMatchObject({ kind: 'identity', identity: { newPhone: '584149998877' } });
+  });
+
+  it('el historial reconoce un chat identificado por id de usuario', () => {
+    const payload = historyWebhook([
+      { metadata: { progress: 10 }, threads: [{ id: USER, messages: [{ from_user_id: USER, id: 'wamid.H1', timestamp: '1763632800', type: 'text', text: { body: 'Hola' } }] }] },
+    ]);
+    const [e] = parseWhatsAppWebhook(payload);
+    expect(e).toMatchObject({ kind: 'history', from: { externalUserId: USER, userId: USER } });
+    expect(e!.history!.messages[0]!.fromBusiness).toBe(false);
+  });
+
+  it('a un cliente sin número se le escribe con "recipient" en vez de "to"', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ messages: [{ id: 'wamid.OUT' }] }), { status: 200 }));
+    const config = { phoneNumberId: '123', accessToken: 'T', graphApiVersion: 'v21.0', fetch: fetchFn };
+    await sendWhatsAppText(config, USER, 'Hola');
+    expect(JSON.parse(String(fetchFn.mock.calls[0]![1]!.body))).toEqual({ messaging_product: 'whatsapp', recipient_type: 'individual', recipient: USER, type: 'text', text: { body: 'Hola' } });
+    await sendWhatsAppText(config, '584141112233', 'Hola');
+    expect(JSON.parse(String(fetchFn.mock.calls[1]![1]!.body))).toMatchObject({ to: '584141112233' });
+    await expect(sendWhatsAppText(config, 'cualquier cosa', 'Hola')).rejects.toThrow('Destinatario inválido');
+  });
+});
+
+describe('botones, listas y plantillas con foto', () => {
+  const setup = () => {
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({ messages: [{ id: 'wamid.OUT' }] }), { status: 200 }));
+    const body = (i: number) => JSON.parse(String(fetchFn.mock.calls[i]![1]!.body));
+    return { config: { phoneNumberId: '123', accessToken: 'T', graphApiVersion: 'v21.0', fetch: fetchFn }, body };
+  };
+
+  it('hasta 3 opciones van como botones; más, como lista; y corta los títulos al largo de WhatsApp', async () => {
+    const { config, body } = setup();
+    await sendWhatsAppInteractive(config, '584141112233', { body: '¿Para qué espacio es?', options: [{ id: 'a', title: 'Baño' }, { id: 'b', title: 'Cocina' }] });
+    expect(body(0).interactive).toEqual({
+      type: 'button',
+      body: { text: '¿Para qué espacio es?' },
+      action: { buttons: [{ type: 'reply', reply: { id: 'a', title: 'Baño' } }, { type: 'reply', reply: { id: 'b', title: 'Cocina' } }] },
+    });
+    const many = ['Baño', 'Cocina', 'Sala', 'Terraza', 'Un título muy largo para una fila'].map((title, i) => ({ id: `o${i}`, title }));
+    await sendWhatsAppInteractive(config, '584141112233', { body: '¿Para qué espacio es?', options: many });
+    expect(body(1).interactive).toMatchObject({ type: 'list', action: { button: 'Ver opciones', sections: [{ rows: expect.any(Array) }] } });
+    expect(body(1).interactive.action.sections[0].rows.at(-1).title).toHaveLength(24);
+    await expect(sendWhatsAppInteractive(config, '584141112233', { body: 'x', options: [] })).rejects.toThrow('Entre 1 y 10');
+  });
+
+  it('la plantilla con foto arriba manda la foto como parámetro del encabezado', async () => {
+    const { config, body } = setup();
+    await sendWhatsAppTemplate(config, '584141112233', { name: 'promo_foto', language: 'es', bodyParams: ['Ana'], headerImageId: 'MEDIA-1' });
+    expect(body(0).template.components).toEqual([
+      { type: 'header', parameters: [{ type: 'image', image: { id: 'MEDIA-1' } }] },
+      { type: 'body', parameters: [{ type: 'text', text: 'Ana' }] },
+    ]);
+  });
+});
+
+describe('crear plantillas', () => {
+  it('sube la foto de ejemplo con la subida reanudable y crea la plantilla con sus ejemplos', async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      calls.push({ url, init: init! });
+      if (url.includes('/uploads')) return new Response(JSON.stringify({ id: 'upload:ABC' }), { status: 200 });
+      if (url.includes('upload:ABC')) return new Response(JSON.stringify({ h: '4::HANDLE' }), { status: 200 });
+      return new Response(JSON.stringify({ id: '777', status: 'PENDING', category: 'MARKETING' }), { status: 200 });
+    });
+    const graph = { graphApiVersion: 'v21.0', fetch: fetchFn };
+    const handle = await uploadTemplateSample(graph, 'TOKEN', '1234', Buffer.from([1, 2, 3]), 'image/jpeg', 'oferta.jpg');
+    expect(handle).toBe('4::HANDLE');
+    expect(calls[0]!.url).toBe('https://graph.facebook.com/v21.0/1234/uploads?file_name=oferta.jpg&file_length=3&file_type=image%2Fjpeg');
+    expect(calls[1]!.url).toBe('https://graph.facebook.com/v21.0/upload:ABC');
+    expect(calls[1]!.init.headers).toMatchObject({ Authorization: 'OAuth TOKEN', file_offset: '0' });
+
+    const created = await createWhatsAppTemplate(graph, 'TOKEN', '5555', {
+      name: 'oferta_julio',
+      language: 'es',
+      category: 'MARKETING',
+      header: { type: 'image', handle },
+      body: 'Hola {{1}}, tenemos ofertas en porcelanato.',
+      examples: ['Ana'],
+      footer: 'Inversiones Mora Mora',
+      buttons: ['Me interesa'],
+    });
+    expect(created).toEqual({ id: '777', status: 'PENDING', category: 'MARKETING' });
+    expect(calls[2]!.url).toBe('https://graph.facebook.com/v21.0/5555/message_templates');
+    expect(JSON.parse(String(calls[2]!.init.body))).toEqual({
+      name: 'oferta_julio',
+      language: 'es',
+      category: 'MARKETING',
+      components: [
+        { type: 'HEADER', format: 'IMAGE', example: { header_handle: ['4::HANDLE'] } },
+        { type: 'BODY', text: 'Hola {{1}}, tenemos ofertas en porcelanato.', example: { body_text: [['Ana']] } },
+        { type: 'FOOTER', text: 'Inversiones Mora Mora' },
+        { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Me interesa' }] },
+      ],
+    });
+    await expect(createWhatsAppTemplate(graph, 'TOKEN', '5555', { name: 'Con Mayúsculas', language: 'es', category: 'UTILITY', body: 'x', examples: [] })).rejects.toThrow('minúsculas');
+  });
+
+  it('muestra el mensaje de Meta cuando rechaza la plantilla', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'Invalid parameter', error_user_msg: 'Ya existe una plantilla con ese nombre' } }), { status: 400 }));
+    await expect(createWhatsAppTemplate({ graphApiVersion: 'v21.0', fetch: fetchFn }, 'T', '5555', { name: 'x', language: 'es', category: 'UTILITY', body: 'Hola', examples: [] })).rejects.toThrow(
+      'Ya existe una plantilla con ese nombre',
+    );
   });
 });
 

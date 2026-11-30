@@ -4,6 +4,7 @@ import { parseWhatsAppWebhook } from '@zenith/channel-whatsapp';
 import { parseMetaMessagingWebhook } from '@zenith/channel-meta';
 import { insertWebhookEvent, purgeOldWebhookEvents, reclaimStaleWebhookEvents, withTenant, type Pool } from '@zenith/db';
 import { processInboundEvent } from '../src/inbound.js';
+import { purgeExpiredConversations } from '../src/retention.js';
 import { hasDb, seedTenant, setupDb } from '../../../packages/db/test/helpers.js';
 import { accountUpdateWebhook, echoWebhook, historyWebhook, stateSyncWebhook, statusWebhook, textWebhook } from '../../../packages/channel-whatsapp/test/fixtures.js';
 
@@ -121,6 +122,45 @@ describe.skipIf(!hasDb)('worker de entrada', () => {
     expect((await owner.query('SELECT reply_to_message_id FROM messages WHERE id = $1', [s.messageId])).rows[0].reply_to_message_id).toBeNull();
   });
 
+  it('cliente con nombre de usuario: sin número se reconoce por su id, y es el mismo contacto cuando muestra el número', async () => {
+    const userId = `VE.U${Date.now()}`;
+    const asUser = (opts: { phone?: string; body: string; userId?: string; system?: Record<string, unknown> }) => {
+      const payload = webhook({ body: opts.body, timestamp: nowTs() });
+      const value = payload.entry[0]!.changes[0]!.value as { messages: Record<string, unknown>[]; contacts: Record<string, unknown>[] };
+      const uid = opts.userId ?? userId;
+      const msg: Record<string, unknown> = { ...value.messages[0]!, from_user_id: uid };
+      if (opts.phone) msg.from = opts.phone;
+      else delete msg.from;
+      if (opts.system) Object.assign(msg, { type: 'system', system: opts.system });
+      value.messages = [msg];
+      value.contacts = [{ user_id: uid, profile: { name: 'Ana Usuario', username: 'ana.usuario' }, ...(opts.phone ? { wa_id: opts.phone } : {}) }];
+      return payload;
+    };
+
+    const [first] = await ingest(asUser({ body: 'Hola, busco porcelanato' }));
+    const a = await processInboundEvent(app, first!);
+    if (a.result !== 'message') throw new Error('se esperaba un mensaje');
+    const identity = async () =>
+      (await owner.query(`SELECT external_user_id, platform_user_id, profile, contact_id FROM contact_identities WHERE tenant_id = $1 AND platform_user_id = $2`, [t.tenantId, userId])).rows[0];
+    expect(await identity()).toMatchObject({ external_user_id: userId, platform_user_id: userId, profile: { name: 'Ana Usuario', username: 'ana.usuario' } });
+    const contact = (await identity()).contact_id;
+    expect((await owner.query('SELECT name, phone FROM contacts WHERE id = $1', [contact])).rows[0]).toEqual({ name: 'Ana Usuario', phone: null });
+
+    // Después escribe mostrando su número: es la misma conversación y el número queda en el contacto.
+    const [second] = await ingest(asUser({ body: 'Este es mi número', phone: '584140000081' }));
+    const b = await processInboundEvent(app, second!);
+    if (b.result !== 'message') throw new Error('se esperaba un mensaje');
+    expect(b.conversationId).toBe(a.conversationId);
+    expect((await owner.query('SELECT phone FROM contacts WHERE id = $1', [contact])).rows[0].phone).toBe('584140000081');
+
+    // WhatsApp le cambia el id de usuario: la identidad sigue siendo la misma y se le escribe al id nuevo.
+    const newId = `${userId}N`;
+    const [changed] = await ingest(asUser({ body: '', userId: newId, system: { type: 'user_changed_user_id', user_id: newId, previous_user_id: userId } }));
+    expect(await processInboundEvent(app, changed!)).toMatchObject({ result: 'contact', contactId: contact });
+    const after = (await owner.query(`SELECT external_user_id, platform_user_id FROM contact_identities WHERE contact_id = $1`, [contact])).rows[0];
+    expect(after).toEqual({ external_user_id: newId, platform_user_id: newId });
+  });
+
   it('guarda la reacción del cliente en el mensaje, sin despertar al bot; otro cliente no puede reaccionar ahí', async () => {
     const [first] = await ingest(webhook({ from: '584140000071', timestamp: nowTs() }));
     const o = await processInboundEvent(app, first!);
@@ -152,6 +192,30 @@ describe.skipIf(!hasDb)('worker de entrada', () => {
     const [off] = await ingest(react('584140000071', undefined, String(Number(nowTs()) + 5)));
     await processInboundEvent(app, off!);
     expect(await reaction()).toBeNull();
+  });
+
+  it('con un plazo configurado, borra las conversaciones sin actividad y los contactos que quedan vacíos', async () => {
+    const [oldId] = await ingest(webhook({ from: '584140000091', timestamp: nowTs() }));
+    const [newId] = await ingest(webhook({ from: '584140000092', timestamp: nowTs() }));
+    const old = await processInboundEvent(app, oldId!);
+    const recent = await processInboundEvent(app, newId!);
+    if (old.result !== 'message' || recent.result !== 'message') throw new Error('se esperaban mensajes');
+    const contactOf = async (conv: string) => (await owner.query('SELECT contact_id FROM conversations WHERE id = $1', [conv])).rows[0]?.contact_id;
+    const oldContact = await contactOf(old.conversationId);
+    // La conversación vieja: sin actividad desde hace 200 días.
+    await owner.query(`UPDATE messages SET created_at = now() - interval '200 days' WHERE conversation_id = $1`, [old.conversationId]);
+    await owner.query(`UPDATE conversations SET updated_at = now() - interval '200 days' WHERE id = $1`, [old.conversationId]);
+    await owner.query(`UPDATE contacts SET updated_at = now() - interval '200 days', created_at = now() - interval '200 days' WHERE id = $1`, [oldContact]);
+
+    // Sin plazo configurado no se borra nada.
+    await owner.query('DELETE FROM privacy_settings WHERE tenant_id = $1', [t.tenantId]);
+    expect((await purgeExpiredConversations(app)).filter((r) => r.tenantId === t.tenantId)).toEqual([]);
+    await owner.query('INSERT INTO privacy_settings (tenant_id, conversation_retention_days) VALUES ($1, 180)', [t.tenantId]);
+    expect((await purgeExpiredConversations(app)).find((r) => r.tenantId === t.tenantId)).toMatchObject({ conversations: 1, contacts: 1 });
+    expect((await owner.query('SELECT 1 FROM conversations WHERE id = $1', [old.conversationId])).rowCount).toBe(0);
+    expect((await owner.query('SELECT 1 FROM contacts WHERE id = $1', [oldContact])).rowCount).toBe(0);
+    expect((await owner.query('SELECT 1 FROM conversations WHERE id = $1', [recent.conversationId])).rowCount).toBe(1);
+    await owner.query('DELETE FROM privacy_settings WHERE tenant_id = $1', [t.tenantId]);
   });
 
   it('borra los eventos de Meta ya terminados de más de 30 días y deja los recientes y los pendientes', async () => {

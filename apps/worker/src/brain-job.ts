@@ -439,11 +439,16 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
     if (!bubbles.length) bubbles.push(brain.reply);
     let textId: string | null = null;
     for (const [i, bubble] of bubbles.entries()) {
+      // Las opciones para tocar van con el último mensaje (el que termina con la pregunta).
+      const options = i === bubbles.length - 1 && brain.options?.length ? brain.options : null;
       const id = await queue(
         'text',
         bubble,
-        { kind: 'text', text: bubble, to: snapshot.recipient, author: 'bot' },
+        options
+          ? { kind: 'options', text: bubble, options, to: snapshot.recipient, author: 'bot' }
+          : { kind: 'text', text: bubble, to: snapshot.recipient, author: 'bot' },
         i === 0 ? key : outboundIdempotencyKey(job.conversationId, job.triggerMessageId, `${REPLY_STEP}:${i + 1}`),
+        options ? [{ options }] : [],
       );
       if (!id) {
         // Otro intento ya guardó la respuesta: se deshace esta transacción.

@@ -8,6 +8,7 @@ import { ContactRound, SearchX, UsersRound } from 'lucide-react';
 import { Avatar, Icon } from './ui';
 import { EmptyState } from './EmptyState';
 import { ConfirmDialog } from './Modal';
+import { PrivacySettings } from './PrivacySettings';
 import { playSound } from './sounds';
 
 /** Señales que salen de los datos (no las escribe nadie): ayudan a priorizar. */
@@ -50,6 +51,7 @@ export function Contacts({
   const [tag, setTag] = useState<string | null>(null);
   const catalog = useTagCatalog();
   const [managing, setManaging] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
   const [items, setItems] = useState<ContactSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
@@ -79,6 +81,7 @@ export function Contacts({
   return (
     <div className={`workspace ${selected ? 'has-selection' : ''}`}>
       <TagManager open={managing} onClose={() => setManaging(false)} />
+      <PrivacySettings open={privacyOpen} onClose={() => setPrivacyOpen(false)} />
       <aside className="inbox" aria-label="Contactos">
         <div className="list-head">
           <div className="list-title">
@@ -120,6 +123,9 @@ export function Contacts({
               <button type="button" className="btn ghost small tag-manage" onClick={() => setManaging(true)}>
                 {Icon.tags}
                 Gestionar etiquetas
+              </button>
+              <button type="button" className="btn ghost small tag-manage" onClick={() => setPrivacyOpen(true)}>
+                Privacidad
               </button>
             </div>
           </div>
@@ -164,7 +170,9 @@ export function Contacts({
                       <b>{c.name}</b>
                       <span className="item-time">{ago(c.lastActivityAt)}</span>
                     </div>
-                    <div className="item-sub">{c.phone ? `+${c.phone}` : c.channels.map((ch) => CHANNEL_LABELS[ch] ?? ch).join(' · ')}</div>
+                    <div className="item-sub">
+                      {c.phone ? `+${c.phone}` : c.username ? `@${c.username}` : c.channels.map((ch) => CHANNEL_LABELS[ch] ?? ch).join(' · ')}
+                    </div>
                     {interest && <p className="interest">{interest}</p>}
                     {(c.tags.length > 0 || waiting || withAgent || c.lastHandoffReason || c.followupSent || c.optOutFollowups) && (
                       <div className="chips">
@@ -304,7 +312,7 @@ function ContactPane({
           <b>{data.name}</b>
           <span className="muted small">
             {data.channels.map((ch) => CHANNEL_LABELS[ch] ?? ch).join(' · ') || 'Sin canal'}
-            {data.phone ? ` · +${data.phone}` : ''}
+            {data.phone ? ` · +${data.phone}` : data.username ? ` · @${data.username} (no comparte su número)` : ''}
           </span>
         </div>
         {data.conversation && (
@@ -423,7 +431,7 @@ function ContactPane({
               <b title={data.name}>{data.name}</b>
               <span className="muted small">
                 {data.channels.map((ch) => CHANNEL_LABELS[ch] ?? ch).join(' · ') || 'Sin canal'}
-                {data.phone ? ` · +${data.phone}` : ''}
+                {data.phone ? ` · +${data.phone}` : data.username ? ` · @${data.username}` : ''}
               </span>
             </span>
           </>

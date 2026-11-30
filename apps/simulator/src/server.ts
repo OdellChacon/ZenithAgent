@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -45,9 +46,30 @@ export interface SimTemplate {
   language: string;
   /** MARKETING o UTILITY, como la clasifica Meta. */
   category?: string;
+  /** Encabezado: texto fijo o foto (la foto se elige al enviarla). */
+  header?: { format: 'TEXT' | 'IMAGE'; text?: string };
   body: string;
+  footer?: string;
   buttons?: string[];
 }
+
+/** Lo que acepta el simulador al crear una plantilla (con los límites de Meta). */
+const createTemplateSchema = z.object({
+  name: z.string().regex(/^[a-z0-9_]{1,512}$/, 'nombre'),
+  language: z.string().min(2).max(20),
+  category: z.enum(['MARKETING', 'UTILITY']),
+  components: z
+    .array(
+      z.object({
+        type: z.enum(['HEADER', 'BODY', 'FOOTER', 'BUTTONS']),
+        format: z.enum(['TEXT', 'IMAGE']).optional(),
+        text: z.string().max(1024).optional(),
+        example: z.object({ header_handle: z.array(z.string()).optional(), body_text: z.array(z.array(z.string())).optional() }).passthrough().optional(),
+        buttons: z.array(z.object({ type: z.literal('QUICK_REPLY'), text: z.string().min(1).max(25) })).max(10).optional(),
+      }),
+    )
+    .min(1),
+});
 
 export interface BotMessage {
   id: string;
@@ -143,9 +165,45 @@ const graphBodySchema = z.discriminatedUnion('type', [
       name: z.string().min(1),
       language: z.object({ code: z.string().min(1) }),
       components: z
-        .array(z.object({ type: z.string(), parameters: z.array(z.object({ type: z.literal('text'), text: z.string() })).optional() }))
+        .array(
+          z.object({
+            type: z.string(),
+            parameters: z
+              .array(
+                z.union([
+                  z.object({ type: z.literal('text'), text: z.string() }),
+                  z.object({ type: z.literal('image'), image: z.object({ id: z.string().min(1) }) }),
+                ]),
+              )
+              .optional(),
+          }),
+        )
         .optional(),
     }),
+  }),
+  // Botones (hasta 3) o lista (hasta 10 opciones), con los límites de Meta.
+  z.object({
+    messaging_product: z.literal('whatsapp'),
+    to: z.string().min(1),
+    type: z.literal('interactive'),
+    interactive: z.discriminatedUnion('type', [
+      z.object({
+        type: z.literal('button'),
+        body: z.object({ text: z.string().min(1).max(1024) }),
+        action: z.object({ buttons: z.array(z.object({ type: z.literal('reply'), reply: z.object({ id: z.string().min(1).max(256), title: z.string().min(1).max(20) }) })).min(1).max(3) }),
+      }),
+      z.object({
+        type: z.literal('list'),
+        body: z.object({ text: z.string().min(1).max(4096) }),
+        action: z.object({
+          button: z.string().min(1).max(20),
+          sections: z
+            .array(z.object({ title: z.string().max(24).optional(), rows: z.array(z.object({ id: z.string().min(1).max(200), title: z.string().min(1).max(24), description: z.string().max(72).optional() })) }))
+            .min(1)
+            .max(10),
+        }),
+      }),
+    ]),
   }),
 ]);
 
@@ -260,6 +318,18 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
   /** Mensajes que mandó cada cliente (wamid → número), para aceptar el "leído" como Meta. */
   const inbound = new Map<string, string>();
   let seq = 0;
+  /**
+   * Clientes que usan nombre de usuario y ocultan su número (teléfono → usuario). Como en
+   * WhatsApp, el negocio los ve por su id de usuario ("VE.…") y les responde con `recipient`.
+   */
+  const usernames = new Map<string, string>();
+  /** Id de usuario de WhatsApp de un número simulado (fijo para cada número). */
+  const waUserId = (phone: string) => `VE.${createHash('sha256').update(`sim-user:${phone}`).digest('hex').slice(0, 20)}`;
+  /** Número al que corresponde un id de usuario (para mostrar la respuesta en su teléfono). */
+  const phoneOfUser = (userId: string) => [...knownPhones].find((p) => waUserId(p) === userId);
+  const knownPhones = new Set<string>();
+  /** Plantillas de la cuenta: las de la configuración y las que se crean por la API. */
+  const templates: Record<string, SimTemplate & { status?: string }> = { ...(deps.templates ?? {}) };
   /** Calidad del número simulado (la cambia /api/sim/meta-event). */
   let quality: 'GREEN' | 'YELLOW' | 'RED' | 'NA' = 'GREEN';
 
@@ -482,10 +552,15 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
         const event = 'postback' in content ? { sender: { id: from }, ...content } : { sender: { id: from }, message: { mid: id, ...content } };
         status = await postWebhook(metaEnvelope(channel, event), channel);
       } else {
+        // Como Meta con nombres de usuario: siempre va el id de usuario; el teléfono, solo si el
+        // cliente no lo oculta.
+        knownPhones.add(from);
+        const userId = waUserId(from);
+        const username = usernames.get(from);
         status = await postWebhook(
           envelope({
-            contacts: [{ profile: { name }, wa_id: from }],
-            messages: [{ from, id, timestamp: String(Math.floor(Date.now() / 1000)), ...content }],
+            contacts: [{ profile: { name, ...(username ? { username } : {}) }, ...(username ? {} : { wa_id: from }), user_id: userId }],
+            messages: [{ ...(username ? {} : { from }), from_user_id: userId, id, timestamp: String(Math.floor(Date.now() / 1000)), ...content }],
           }),
         );
       }
@@ -583,9 +658,21 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
       bus.emit('read', { to, typing: readBody.data.typing_indicator?.type === 'text' });
       return { success: true };
     }
-    const parsed = graphBodySchema.safeParse(req.body);
+    // A un cliente que oculta su número se le escribe por su id de usuario (`recipient`).
+    let raw = req.body as Record<string, unknown>;
+    let sentToUserId: string | undefined;
+    if (raw && typeof raw === 'object' && !raw.to && typeof raw.recipient === 'string') {
+      const phone = phoneOfUser(raw.recipient);
+      if (!phone) return reply.code(400).send({ error: { code: 131062, message: 'Id de usuario desconocido' } });
+      sentToUserId = raw.recipient;
+      raw = { ...raw, to: phone };
+    }
+    const parsed = graphBodySchema.safeParse(raw);
     if (!parsed.success) return reply.code(400).send({ error: { code: 100, message: 'Cuerpo inválido' } });
     const body = parsed.data;
+    if (body.type === 'interactive' && body.interactive.type === 'list' && body.interactive.action.sections.reduce((n, s) => n + s.rows.length, 0) > 10) {
+      return reply.code(400).send({ error: { code: 131009, message: 'Una lista admite hasta 10 opciones' } });
+    }
     const mediaRef = body.type === 'image' ? body.image : body.type === 'video' ? body.video : body.type === 'document' ? body.document : null;
     if (mediaRef && !media.has(mediaRef.id)) {
       return reply.code(400).send({ error: { code: 131053, message: 'Id de archivo desconocido' } });
@@ -593,19 +680,38 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
 
     let text: string;
     let buttons: string[] | undefined;
+    let templateImage: string | undefined;
     if (body.type === 'template') {
       // Como Meta: la plantilla tiene que existir aprobada en ese idioma y con sus parámetros.
-      const tpl = deps.templates?.[body.template.name];
+      const tpl = templates[body.template.name];
       if (!tpl || tpl.language !== body.template.language.code) {
         return reply.code(404).send({ error: { code: 132001, message: 'La plantilla no existe en ese idioma' } });
       }
-      const params = (body.template.components ?? []).find((c) => c.type === 'body')?.parameters?.map((p) => p.text) ?? [];
+      if (tpl.status && tpl.status !== 'APPROVED') {
+        return reply.code(400).send({ error: { code: 132015, message: 'La plantilla todavía no está aprobada' } });
+      }
+      const components = body.template.components ?? [];
+      const params = (components.find((c) => c.type === 'body')?.parameters ?? []).flatMap((p) => (p.type === 'text' ? [p.text] : []));
       const rendered = renderSimTemplate(tpl, params);
       if (rendered === null) {
         return reply.code(400).send({ error: { code: 132000, message: 'El número de parámetros no coincide con la plantilla' } });
       }
-      text = rendered;
+      // Encabezado con foto: hay que mandarla (un archivo ya subido).
+      const headerImage = components.find((c) => c.type === 'header')?.parameters?.find((p) => p.type === 'image');
+      if (tpl.header?.format === 'IMAGE') {
+        if (!headerImage || headerImage.type !== 'image' || !media.has(headerImage.image.id)) {
+          return reply.code(400).send({ error: { code: 132012, message: 'Falta la foto del encabezado' } });
+        }
+        templateImage = `/sim-media/${encodeURIComponent(headerImage.image.id)}`;
+      }
+      text = [tpl.header?.format === 'TEXT' ? `*${tpl.header.text}*` : '', rendered, tpl.footer ? `_${tpl.footer}_` : ''].filter(Boolean).join('\n\n');
       buttons = tpl.buttons?.length ? tpl.buttons : undefined;
+    } else if (body.type === 'interactive') {
+      text = body.interactive.body.text;
+      buttons =
+        body.interactive.type === 'button'
+          ? body.interactive.action.buttons.map((b) => b.reply.title)
+          : body.interactive.action.sections.flatMap((s) => s.rows.map((r) => r.title));
     } else {
       text = body.type === 'text' ? body.text.body : (mediaRef?.caption ?? '');
     }
@@ -616,6 +722,7 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
       text,
       channel: 'whatsapp',
       ...(body.type === 'image' ? { image: `/sim-media/${encodeURIComponent(body.image.id)}` } : {}),
+      ...(templateImage ? { image: templateImage } : {}),
       ...(body.type === 'video' || body.type === 'document'
         ? {
             file: {
@@ -637,12 +744,26 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     for (const [i, state] of (['delivered', 'read'] as const).entries()) {
       setTimeout(() => {
         void postWebhook(
-          envelope({ statuses: [{ id: message.id, status: state, timestamp: String(Math.floor(Date.now() / 1000)), recipient_id: message.to }] }),
+          envelope({
+            statuses: [
+              {
+                id: message.id,
+                status: state,
+                timestamp: String(Math.floor(Date.now() / 1000)),
+                ...(sentToUserId ? {} : { recipient_id: message.to }),
+                recipient_user_id: waUserId(message.to),
+              },
+            ],
+          }),
         ).catch(() => undefined);
       }, delay * (i + 1));
     }
 
-    return { messaging_product: 'whatsapp', contacts: [{ input: message.to, wa_id: message.to }], messages: [{ id: message.id }] };
+    return {
+      messaging_product: 'whatsapp',
+      contacts: [sentToUserId ? { input: sentToUserId, user_id: sentToUserId } : { input: message.to, wa_id: message.to }],
+      messages: [{ id: message.id }],
+    };
   });
 
   /** Subida de archivos, como /{phone_number_id}/media de Meta. */
@@ -789,17 +910,110 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     if (!/^Bearer \S+$/.test(req.headers.authorization ?? '')) {
       return reply.code(401).send({ error: { code: 190, message: 'Falta el token de acceso' } });
     }
-    const data = Object.entries(deps.templates ?? {}).map(([name, t]) => ({
+    const data = Object.entries(templates).map(([name, t]) => ({
       name,
       language: t.language,
-      status: 'APPROVED',
+      status: t.status ?? 'APPROVED',
       category: t.category ?? 'UTILITY',
       components: [
+        ...(t.header ? [{ type: 'HEADER', format: t.header.format, ...(t.header.text ? { text: t.header.text } : {}) }] : []),
         { type: 'BODY', text: t.body },
+        ...(t.footer ? [{ type: 'FOOTER', text: t.footer }] : []),
         ...(t.buttons?.length ? [{ type: 'BUTTONS', buttons: t.buttons.map((text) => ({ type: 'QUICK_REPLY', text })) }] : []),
       ],
     }));
     return { data };
+  });
+
+  /**
+   * Crear una plantilla (POST /{waba_id}/message_templates). Como Meta: queda "en revisión" y, a
+   * los pocos segundos, el simulador la aprueba y avisa por el webhook de estado de plantillas.
+   */
+  app.post<{ Params: { version: string; wabaId: string } }>('/:version/:wabaId/message_templates', async (req, reply) => {
+    if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Falta el token de acceso' } });
+    const parsed = createTemplateSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 100, message: `Plantilla inválida: ${parsed.error.issues[0]?.message ?? ''}` } });
+    const t = parsed.data;
+    if (templates[t.name]) return reply.code(400).send({ error: { code: 2388024, message: 'Ya existe una plantilla con ese nombre e idioma' } });
+    const header = t.components.find((c) => c.type === 'HEADER');
+    const body = t.components.find((c) => c.type === 'BODY');
+    const footer = t.components.find((c) => c.type === 'FOOTER');
+    const buttons = t.components.find((c) => c.type === 'BUTTONS');
+    if (!body?.text) return reply.code(400).send({ error: { code: 100, message: 'Falta el cuerpo' } });
+    if (header?.format === 'IMAGE' && !header.example?.header_handle?.[0]?.startsWith('4::')) {
+      return reply.code(400).send({ error: { code: 100, message: 'Falta el ejemplo de la imagen (header_handle)' } });
+    }
+    const id = String(Date.now()).slice(-9);
+    templates[t.name] = {
+      language: t.language,
+      category: t.category,
+      body: body.text,
+      status: 'PENDING',
+      ...(header ? { header: { format: header.format as 'TEXT' | 'IMAGE', ...(header.text ? { text: header.text } : {}) } } : {}),
+      ...(footer?.text ? { footer: footer.text } : {}),
+      ...(buttons?.buttons?.length ? { buttons: buttons.buttons.map((b) => b.text) } : {}),
+    };
+    setTimeout(() => {
+      const tpl = templates[t.name];
+      if (!tpl) return;
+      tpl.status = 'APPROVED';
+      const time = Math.floor(Date.now() / 1000);
+      void postWebhook({
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            id: req.params.wabaId,
+            time,
+            changes: [
+              {
+                field: 'message_template_status_update',
+                value: { event: 'APPROVED', message_template_id: Number(id), message_template_name: t.name, message_template_language: t.language, reason: 'NONE', message_template_category: t.category },
+              },
+            ],
+          },
+        ],
+      }).catch(() => undefined);
+    }, deps.statusDelayMs ?? 3000);
+    return { id, status: 'PENDING', category: t.category };
+  });
+
+  /**
+   * Subida reanudable de Meta, para la foto de ejemplo de una plantilla: 1) POST
+   * /{app_id}/uploads crea la sesión; 2) POST /{sesión} con el archivo devuelve el "handle".
+   */
+  const uploadSessions = new Map<string, { length: number; type: string }>();
+  app.post<{ Params: { version: string; appId: string }; Querystring: Record<string, string | undefined> }>('/:version/:appId/uploads', async (req, reply) => {
+    if (!bearer(req.headers.authorization) && !req.query.access_token) return reply.code(401).send({ error: { code: 190, message: 'Falta el token de acceso' } });
+    const length = Number(req.query.file_length);
+    const type = req.query.file_type ?? '';
+    if (!Number.isInteger(length) || length <= 0 || !['image/jpeg', 'image/png'].includes(type)) {
+      return reply.code(400).send({ error: { code: 100, message: 'Parámetros de subida inválidos' } });
+    }
+    const session = `upload:sim${Date.now()}${++seq}`;
+    uploadSessions.set(session, { length, type });
+    return { id: session };
+  });
+  app.addContentTypeParser(['image/jpeg', 'image/png', 'application/octet-stream'], { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
+  app.post<{ Params: { version: string; session: string } }>('/:version/:session', async (req, reply) => {
+    const session = uploadSessions.get(req.params.session);
+    if (!session) return reply.code(404).send({ error: { code: 100, message: 'Sesión de subida desconocida' } });
+    if (!/^OAuth \S+$/.test(String(req.headers.authorization ?? ''))) return reply.code(401).send({ error: { code: 190, message: 'Falta el token (OAuth)' } });
+    const data = req.body as Buffer;
+    if (!Buffer.isBuffer(data) || data.length !== session.length) return reply.code(400).send({ error: { code: 100, message: 'El archivo no coincide con la sesión' } });
+    uploadSessions.delete(req.params.session);
+    return { h: `4::sim-${createHash('sha256').update(data).digest('hex').slice(0, 16)}` };
+  });
+
+  /** Para probar clientes con nombre de usuario: oculta (o vuelve a mostrar) el número de un cliente. */
+  app.post('/api/sim/username', async (req, reply) => {
+    const parsed = z
+      .object({ from: z.string().regex(/^\d{8,15}$/), username: z.string().trim().regex(/^[a-z0-9._]{3,35}$/i).nullable() })
+      .safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 'invalid_input', message: 'Usuario inválido: letras, números, punto o guion bajo (3 a 35)' } });
+    if (parsed.data.username) usernames.set(parsed.data.from, parsed.data.username);
+    else usernames.delete(parsed.data.from);
+    knownPhones.add(parsed.data.from);
+    return { ok: true, userId: waUserId(parsed.data.from) };
   });
 
   app.get<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/oauth/access_token', async (req, reply) => {

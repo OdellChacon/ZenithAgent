@@ -432,6 +432,10 @@ a { color: var(--accent); }
 .msg .quote-text span { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .msg .quote img { flex: none; width: 52px; max-width: none; height: auto; min-height: 44px; object-fit: cover; border-radius: 0; }
 .msg.flash { animation: msg-flash 1.4s ease-out; }
+/* Opciones para tocar que el bot puso debajo del mensaje. */
+.msg-options { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.msg-options span { padding: 3px 10px; border-radius: 999px; font-size: 12.5px; color: var(--accent); background: var(--panel-solid);
+                    border: 1px solid color-mix(in oklch, var(--accent) 35%, var(--line)); }
 /* Reacción del cliente, como en WhatsApp: una pastilla con el emoji colgando del borde inferior. */
 .msg:has(> .reaction) { position: relative; margin-bottom: 14px; }
 .msg > .reaction { position: absolute; bottom: -13px; left: 10px; min-width: 26px; height: 24px; padding: 0 6px; display: grid; place-items: center;
@@ -530,6 +534,22 @@ button.chip.tag.on .muted { color: inherit; opacity: .8; }
 .template-list li > span:first-child { flex: 1; min-width: 160px; }
 .template-list code { font-size: 13px; }
 .template-list .template-reason { flex-basis: 100%; }
+.templates-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+
+/* Crear un mensaje predefinido: formulario a la izquierda, vista previa a la derecha. */
+.modal:has(.tc) { width: min(920px, calc(100vw - 24px)); }
+.tc { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; }
+.tc-form { display: grid; gap: 14px; align-content: start; }
+.tc-form input:not([type='radio']):not([type='file']), .tc-form textarea { width: 100%; }
+.tc-choice { border: 0; padding: 0; margin: 0; display: grid; gap: 6px; }
+.tc-choice label { display: flex; gap: 8px; align-items: center; font-size: 14px; cursor: pointer; }
+.tc-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.tc-row input { flex: 1; }
+.tc-add { justify-self: start; }
+.tc-preview { position: sticky; top: 0; align-self: start; display: grid; gap: 8px; padding: 14px; border-radius: 14px; background: var(--raise); border: 1px solid var(--line); }
+.tc-bubble { justify-self: start; max-width: 100%; }
+.tc-error { margin: 0 auto 0 0; }
+@media (max-width: 760px) { .tc { grid-template-columns: 1fr; } .tc-preview { position: static; } }
 .connect-result { display: grid; gap: 6px; }
 .ok-text { color: var(--ok); margin: 0; }
 
@@ -939,6 +959,10 @@ input.tm-name:focus { outline: none; border-color: var(--accent); text-transform
 .tpl-fields input { padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--raise); color: var(--ink); }
 .tpl-fields input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
 .tpl-bubble { justify-self: end; max-width: min(460px, 92%); padding: 10px 12px; border-radius: 16px 16px 5px 16px; background: var(--agent); display: grid; gap: 6px; box-shadow: var(--shadow-sm); }
+.tpl-image { display: block; width: 100%; max-height: 220px; object-fit: cover; border-radius: 10px; }
+.tpl-image.empty { display: grid; place-items: center; height: 120px; border: 1.5px dashed var(--line-strong); color: var(--muted); font-size: 13px; }
+.tpl-image-pick { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+.tpl-photo-chip { margin-right: 4px; font-size: 11px; }
 .tpl-preview { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
 .tpl-preview mark { border-radius: 5px; padding: 0 3px; }
 .tpl-filled { background: color-mix(in srgb, var(--accent) 22%, transparent); color: inherit; }

@@ -6,8 +6,8 @@ import { playSound } from './sounds';
 import { Icon } from './ui';
 
 const CATEGORY: Record<string, { label: string; hint: string }> = {
-  MARKETING: { label: 'Marketing', hint: 'Meta la cobra como mensaje de marketing.' },
-  UTILITY: { label: 'Utilidad', hint: 'Meta la cobra como mensaje de utilidad (más barata que marketing).' },
+  MARKETING: { label: 'Promoción', hint: 'WhatsApp la cobra como mensaje de promoción.' },
+  UTILITY: { label: 'Seguimiento', hint: 'WhatsApp la cobra como mensaje de seguimiento (más barato que una promoción).' },
   AUTHENTICATION: { label: 'Autenticación', hint: 'Para códigos de verificación.' },
 };
 
@@ -66,6 +66,22 @@ export function TemplateComposer({
   const [values, setValues] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  // Foto del encabezado, para las plantillas que la llevan.
+  const [image, setImage] = useState<File | null>(null);
+  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!image) return setImageUrl(null);
+    const url = URL.createObjectURL(image);
+    setImageUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [image]);
+  const pickImage = (f: File | undefined) => {
+    if (!f) return;
+    if (!['image/jpeg', 'image/png'].includes(f.type)) return setError('La foto debe ser JPG o PNG.');
+    if (f.size > 5 * 1024 * 1024) return setError('La foto supera los 5 MB.');
+    setError(null);
+    setImage(f);
+  };
 
   useEffect(() => {
     let alive = true;
@@ -82,12 +98,13 @@ export function TemplateComposer({
   const choose = (t: MessageTemplate) => {
     setPicked(t);
     setError(null);
+    setImage(null);
     // Sugerencias: {{1}} suele ser el nombre del cliente y {{2}} el del asesor.
     const guess = [firstName(contactName), firstName(agentName)];
     setValues(Array.from({ length: t.params }, (_, i) => guess[i] ?? ''));
   };
 
-  const missing = useMemo(() => values.some((v) => !v.trim()), [values]);
+  const missing = useMemo(() => values.some((v) => !v.trim()) || Boolean(picked?.headerImage && !image), [values, picked, image]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -95,7 +112,11 @@ export function TemplateComposer({
     setBusy(true);
     setError(null);
     try {
-      await api.sendTemplate(conversationId, { name: picked.name, language: picked.language, params: values.map((v) => v.trim()), clientId: crypto.randomUUID() });
+      await api.sendTemplate(
+        conversationId,
+        { name: picked.name, language: picked.language, params: values.map((v) => v.trim()), clientId: crypto.randomUUID() },
+        picked.headerImage && image ? image : undefined,
+      );
       playSound('sent');
       setPicked(null);
       onSent();
@@ -114,7 +135,7 @@ export function TemplateComposer({
         </span>
         <div>
           <b>Pasaron más de 24 h desde el último mensaje del cliente</b>
-          <p className="muted small">WhatsApp solo permite escribirle con una plantilla aprobada por Meta. Cuando el cliente responda, vuelves a escribir libre.</p>
+          <p className="muted small">WhatsApp solo permite escribirle con un mensaje predefinido que WhatsApp ya aprobó. Cuando el cliente responda, vuelves a escribir libre.</p>
         </div>
       </div>
 
@@ -127,7 +148,9 @@ export function TemplateComposer({
         </p>
       )}
       {items === null && !error && <div className="skeleton"><i /></div>}
-      {items?.length === 0 && <p className="muted small">Este número no tiene plantillas aprobadas. Se crean y aprueban en el administrador de WhatsApp de Meta.</p>}
+      {items?.length === 0 && (
+        <p className="muted small">Este número todavía no tiene mensajes predefinidos aprobados. Un administrador puede crearlos en la sección WhatsApp del panel.</p>
+      )}
 
       <AnimatePresence mode="wait" initial={false}>
         {!picked && items && items.length > 0 && (
@@ -141,7 +164,9 @@ export function TemplateComposer({
                       {CATEGORY[t.category]?.label ?? t.category}
                     </span>
                   </span>
-                  <span className="tpl-card-body">{t.body}</span>
+                  <span className="tpl-card-body">
+                    {t.headerImage && <span className="chip muted-chip tpl-photo-chip">Lleva foto</span>} {t.body}
+                  </span>
                 </button>
               </li>
             ))}
@@ -174,7 +199,15 @@ export function TemplateComposer({
                 ))}
               </div>
             )}
+            {picked.headerImage && (
+              <label className="tpl-image-pick">
+                <span>Foto de arriba (JPG o PNG, hasta 5 MB)</span>
+                <input type="file" accept="image/jpeg,image/png" onChange={(e) => pickImage(e.target.files?.[0])} />
+              </label>
+            )}
             <div className="tpl-bubble">
+              {picked.headerImage &&
+                (imageUrl ? <img className="tpl-image" src={imageUrl} alt="Foto que va arriba del mensaje" /> : <span className="tpl-image empty">Elige la foto</span>)}
               {picked.header && <b>{picked.header}</b>}
               <Preview body={picked.body} values={values} />
               {picked.footer && <small className="muted">{picked.footer}</small>}

@@ -92,8 +92,16 @@ describe.skipIf(!hasDb)('API del panel', () => {
     }
     if (url.pathname.endsWith('/subscribed_apps') || url.pathname.endsWith('/register')) return json(200, { success: true });
     if (url.pathname.endsWith('/smb_app_data')) return json(200, { messaging_product: 'whatsapp', request_id: 'req-1' });
+    // Subida reanudable de la foto de ejemplo de una plantilla nueva.
+    if (url.pathname.endsWith('/APP-1/uploads')) return json(200, { id: 'upload:SESION1' });
+    if (url.pathname.endsWith('/upload:SESION1')) return json(200, { h: '4::HANDLE-EJEMPLO' });
     if (url.pathname.endsWith('/message_templates')) {
       if (init && (init.headers as Record<string, string>)?.Authorization !== 'Bearer TOKEN-PLANTILLAS') return json(401, { error: { code: 190, message: 'Invalid OAuth access token' } });
+      if (init?.method === 'POST') {
+        const created = JSON.parse(String(init.body)) as { name: string };
+        if (created.name === 'ya_existe') return json(400, { error: { message: 'Invalid parameter', error_user_msg: 'Ya existe una plantilla con ese nombre' } });
+        return json(200, { id: '991', status: 'PENDING', category: 'UTILITY' });
+      }
       return json(200, {
         data: [
           {
@@ -103,7 +111,7 @@ describe.skipIf(!hasDb)('API del panel', () => {
             category: 'UTILITY',
             components: [{ type: 'BODY', text: 'Hola {{1}}, le escribe {{2}}. ¿Seguimos con su consulta?' }, { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Sí' }] }],
           },
-          // Con foto en el encabezado: el panel todavía no la sabe mandar, no se ofrece.
+          // Con foto en el encabezado: el asesor elige la foto al enviarla.
           { name: 'promo_foto', language: 'es', status: 'APPROVED', category: 'MARKETING', components: [{ type: 'HEADER', format: 'IMAGE' }, { type: 'BODY', text: 'Oferta' }] },
         ],
       });
@@ -584,7 +592,19 @@ describe.skipIf(!hasDb)('API del panel', () => {
     const list = await call('GET', '/templates');
     expect(list.statusCode).toBe(200);
     expect(list.json().items).toEqual([
-      { name: 'retomar_consulta', language: 'es', category: 'UTILITY', body: 'Hola {{1}}, le escribe {{2}}. ¿Seguimos con su consulta?', params: 2, header: null, footer: null, buttons: ['Sí'] },
+      {
+        name: 'retomar_consulta',
+        language: 'es',
+        category: 'UTILITY',
+        body: 'Hola {{1}}, le escribe {{2}}. ¿Seguimos con su consulta?',
+        params: 2,
+        header: null,
+        headerImage: false,
+        footer: null,
+        buttons: ['Sí'],
+      },
+      // Con foto arriba: el asesor elige la foto al enviarla.
+      { name: 'promo_foto', language: 'es', category: 'MARKETING', body: 'Oferta', params: 0, header: null, headerImage: true, footer: null, buttons: [] },
     ]);
 
     // El texto libre sigue cerrado; hay que tomar la conversación para mandar la plantilla.
@@ -617,10 +637,108 @@ describe.skipIf(!hasDb)('API del panel', () => {
     const detail = (await app.inject({ method: 'GET', url: `/api/v1/conversations/${convId}`, headers: headers(cookie) })).json();
     expect(detail.messages.at(-1)).toMatchObject({ type: 'template', author: 'agent', body: 'Hola Rosa, le escribe Ana. ¿Seguimos con su consulta?' });
 
+    // Plantilla con foto arriba: sin foto no sale; con la foto (multipart) queda guardada y en cola.
+    expect((await send({ name: 'promo_foto', language: 'es', params: [] })).json().error.message).toContain('elige la foto');
+    const boundary = '----tpl';
+    const multipart = (file: Buffer, filename: string) =>
+      Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="template"\r\n\r\n${JSON.stringify({ name: 'promo_foto', language: 'es', params: [], clientId: randomUUID() })}\r\n`),
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: image/jpeg\r\n\r\n`),
+        file,
+        Buffer.from(`\r\n--${boundary}--\r\n`),
+      ]);
+    const sendWithImage = (body: Buffer) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${convId}/templates`,
+        headers: { ...headers(cookie), 'content-type': `multipart/form-data; boundary=${boundary}` },
+        payload: body,
+      });
+    expect((await sendWithImage(multipart(Buffer.from('%PDF-1.4 no es foto'), 'x.jpg'))).statusCode).toBe(415);
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    const withImage = await sendWithImage(multipart(jpeg, 'oferta.jpg'));
+    expect(withImage.statusCode).toBe(200);
+    const imgRow = (
+      await owner.query(`SELECT m.attachments, o.payload FROM outbound_messages o JOIN messages m ON m.id = o.message_id WHERE o.id = $1`, [withImage.json().outboundMessageId])
+    ).rows[0];
+    expect(imgRow.payload).toMatchObject({ kind: 'template', name: 'promo_foto', headerFileId: expect.any(String) });
+    expect(imgRow.attachments[0]).toMatchObject({ fileId: imgRow.payload.headerFileId, mediaType: 'image' });
+    const shown = (await app.inject({ method: 'GET', url: `/api/v1/conversations/${convId}`, headers: headers(cookie) })).json().messages.at(-1);
+    expect(shown.file).toMatchObject({ mediaType: 'image', url: `/api/v1/files/${imgRow.payload.headerFileId}` });
+
     // Otro negocio no ve ni usa las plantillas de esta conversación.
     const ajeno = (await login(users.ajeno.email)).cookie;
     expect((await call('GET', '/templates', undefined, ajeno)).statusCode).toBe(503);
     graphCalls.length = 0; // el Meta falso es compartido con otras pruebas
+  });
+
+  it('el dueño o un administrador crea un mensaje predefinido y lo manda a revisión; un asesor no', async () => {
+    const create = (payload: unknown, cookie: string, image?: Buffer) => {
+      const boundary = '----crear';
+      const body = Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="template"\r\n\r\n${JSON.stringify(payload)}\r\n`),
+        ...(image
+          ? [Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="ejemplo.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`), image, Buffer.from('\r\n')]
+          : []),
+        Buffer.from(`--${boundary}--\r\n`),
+      ]);
+      return app.inject({ method: 'POST', url: '/api/v1/whatsapp/templates', headers: { ...headers(cookie), 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: body });
+    };
+    const base = { name: 'Recordatorio de cotización', category: 'UTILITY', header: { type: 'none' }, body: 'Hola {{1}}, ¿seguimos con su cotización?', examples: ['Ana'], buttons: ['Sí', 'Más tarde'] };
+    expect((await create(base, (await login(users.ana.email)).cookie)).statusCode).toBe(403);
+
+    const admin = (await login(users.admin.email)).cookie;
+    const bad = async (payload: unknown, text: string) => expect((await create(payload, admin)).json().error.message).toContain(text);
+    await bad({ ...base, examples: [] }, 'ejemplo para cada dato');
+    await bad({ ...base, body: '{{1}}, hola' }, 'empiece o termine');
+    await bad({ ...base, body: 'Hola {{2}} ¿sí?', examples: ['x', 'y'] }, 'en orden');
+    await bad({ ...base, buttons: ['Sí', 'sí'] }, 'dos botones iguales');
+    await bad({ ...base, header: { type: 'image' } }, 'foto de ejemplo');
+
+    graphCalls.length = 0;
+    const ok = await create(base, admin);
+    expect(ok.json()).toEqual({ ok: true, name: 'recordatorio_de_cotizacion', status: 'PENDING' });
+    const sent = graphCalls.find((c) => c.startsWith('POST') && c.includes('/message_templates'))!;
+    expect(JSON.parse(sent.slice(sent.indexOf('{')))).toMatchObject({
+      name: 'recordatorio_de_cotizacion',
+      language: 'es',
+      category: 'UTILITY',
+      components: [
+        { type: 'BODY', text: 'Hola {{1}}, ¿seguimos con su cotización?', example: { body_text: [['Ana']] } },
+        { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Sí' }, { type: 'QUICK_REPLY', text: 'Más tarde' }] },
+      ],
+    });
+    // Queda en la lista como "en revisión".
+    const channels = (await app.inject({ method: 'GET', url: '/api/v1/channels', headers: headers(admin) })).json();
+    expect(channels.templates).toContainEqual(expect.objectContaining({ name: 'recordatorio_de_cotizacion', event: 'PENDING', label: 'En revisión', problem: false }));
+
+    // Con foto: primero la subida reanudable (con el id de la app) y después la plantilla con el "handle".
+    graphCalls.length = 0;
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    expect((await create({ ...base, name: 'Oferta con foto', category: 'MARKETING', header: { type: 'image' } }, admin, jpeg)).statusCode).toBe(200);
+    expect(graphCalls[0]).toMatch(/^POST \/v27\.0\/APP-1\/uploads\?file_name=ejemplo\.jpg&file_length=12&file_type=image%2Fjpeg/);
+    expect(graphCalls[1]).toMatch(/^POST \/v27\.0\/upload:SESION1/);
+    expect(graphCalls[2]).toContain('"header_handle":["4::HANDLE-EJEMPLO"]');
+
+    // Si WhatsApp la rechaza, se muestra su motivo.
+    expect((await create({ ...base, name: 'ya existe' }, admin)).json().error.message).toContain('Ya existe una plantilla con ese nombre');
+    await owner.query('DELETE FROM whatsapp_template_status WHERE tenant_id = $1', [t.tenantId]);
+    graphCalls.length = 0;
+  });
+
+  it('el plazo para guardar conversaciones: todos lo ven, solo el dueño o un administrador lo cambia', async () => {
+    const ana = (await login(users.ana.email)).cookie;
+    const admin = (await login(users.admin.email)).cookie;
+    const get = (c: string) => app.inject({ method: 'GET', url: '/api/v1/settings/privacy', headers: headers(c) });
+    const put = (c: string, retentionDays: unknown) => app.inject({ method: 'PUT', url: '/api/v1/settings/privacy', headers: headers(c), payload: { retentionDays } });
+    expect((await get(ana)).json()).toMatchObject({ retentionDays: null, canManage: false });
+    expect((await put(ana, 365)).statusCode).toBe(403);
+    expect((await put(admin, 12)).statusCode).toBe(400);
+    expect((await put(admin, 365)).statusCode).toBe(200);
+    expect((await get(admin)).json()).toMatchObject({ retentionDays: 365, canManage: true });
+    expect((await get((await login(users.ajeno.email)).cookie)).json().retentionDays).toBeNull();
+    expect((await put(admin, null)).statusCode).toBe(200);
+    expect((await get(ana)).json().retentionDays).toBeNull();
   });
 
   it('muestra los números desconectados por Meta solo a su negocio', async () => {

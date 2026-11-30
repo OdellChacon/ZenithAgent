@@ -238,6 +238,49 @@ describe.skipIf(!hasDb)('turno completo del bot', () => {
     }
   });
 
+  it('el bot ofrece opciones para tocar: salen como botones en WhatsApp con el último mensaje', async () => {
+    const sent: unknown[] = [];
+    const meta = vi.fn<typeof fetch>(async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ messages: [{ id: `wamid.O${++seq}` }] }), { status: 200 });
+    });
+    const msg = await customerSays('Hola, busco cerámica', '584141230188');
+    const turn = await processBrainJob(
+      {
+        pool: app,
+        llm: scriptedLlm([tool('ofrecer_opciones', { opciones: ['Baño', 'Cocina', 'Sala'] }), text('Con gusto le ayudo.\n\n¿Para qué espacio es?')]).llm,
+      },
+      { tenantId: t.tenantId, conversationId: msg.conversationId, triggerMessageId: msg.messageId },
+    );
+    if (turn.result !== 'replied') throw new Error('se esperaba respuesta');
+    await processOutboundBatch({ ...outboundDeps(), fetch: meta }, { tenantId: t.tenantId, outboundMessageIds: turn.outboundMessageIds });
+    expect(sent.at(-1)).toMatchObject({
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: '¿Para qué espacio es?' },
+        action: { buttons: [{ reply: { id: 'opcion:1', title: 'Baño' } }, { reply: { title: 'Cocina' } }, { reply: { title: 'Sala' } }] },
+      },
+    });
+    // El panel guarda las opciones con el mensaje.
+    const last = await withTenant(app, t.tenantId, async (c) =>
+      (await c.query(`SELECT body, attachments FROM messages WHERE conversation_id = $1 AND direction = 'out' ORDER BY seq DESC LIMIT 1`, [msg.conversationId])).rows[0],
+    );
+    expect(last).toEqual({ body: '¿Para qué espacio es?', attachments: [{ options: ['Baño', 'Cocina', 'Sala'] }] });
+  });
+
+  it('las opciones inválidas se rechazan y el bot sigue sin ellas', async () => {
+    const msg = await customerSays('Hola', '584141230189');
+    const { llm, calls } = scriptedLlm([tool('ofrecer_opciones', { opciones: ['Una opción demasiado larga para un botón'] }), text('¿En qué le ayudo?')]);
+    const turn = await processBrainJob({ pool: app, llm }, { tenantId: t.tenantId, conversationId: msg.conversationId, triggerMessageId: msg.messageId });
+    if (turn.result !== 'replied') throw new Error('se esperaba respuesta');
+    expect(JSON.stringify(calls[1]?.messages)).toContain('al menos 2 opciones');
+    const payloads = await withTenant(app, t.tenantId, async (c) =>
+      (await c.query(`SELECT payload->>'kind' AS kind FROM outbound_messages WHERE id = ANY($1)`, [turn.outboundMessageIds])).rows.map((r) => r.kind),
+    );
+    expect(payloads).toEqual(['text']);
+  });
+
   it('si el negocio lo permite, el bot manda un catálogo antes del texto y después lo ve en el historial', async () => {
     const pdf = Buffer.from('%PDF-1.4 catálogo de prueba');
     const ins = (title: string, botEnabled: boolean) =>

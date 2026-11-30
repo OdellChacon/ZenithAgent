@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { AccountNotice, DeliveryState, HistoryMessage, MediaRef, MediaType, ParsedEvent } from '@zenith/core';
+import { WHATSAPP_USER_ID_RE } from './send.js';
 
 /**
  * Esquema mínimo del webhook de WhatsApp Cloud API. Solo se exige lo que se usa; el resto
@@ -37,7 +38,21 @@ const revokeSchema = z.object({ original_message_id: z.string().min(1) }).passth
 const messageSchema = z
   .object({
     id: z.string().min(1),
-    from: z.string().min(1),
+    // El teléfono puede faltar si el cliente usa nombre de usuario y no comparte su número;
+    // from_user_id (id de usuario de WhatsApp) viene siempre (Meta, 2026).
+    from: z.string().min(1).optional(),
+    from_user_id: z.string().min(1).optional(),
+    // Cambio de número o de id de usuario del cliente (type "system").
+    system: z
+      .object({
+        type: z.string().optional(),
+        wa_id: z.string().optional(),
+        new_wa_id: z.string().optional(),
+        user_id: z.string().optional(),
+        previous_user_id: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
     timestamp: z.string().regex(/^\d+$/),
     type: z.string(),
     text: z.object({ body: z.string() }).optional(),
@@ -91,7 +106,15 @@ const valueSchema = z
   .object({
     metadata: z.object({ phone_number_id: z.string().min(1) }).passthrough(),
     contacts: z
-      .array(z.object({ wa_id: z.string(), profile: z.object({ name: z.string() }).partial().optional() }).passthrough())
+      .array(
+        z
+          .object({
+            wa_id: z.string().optional(),
+            user_id: z.string().optional(),
+            profile: z.object({ name: z.string(), username: z.string() }).partial().optional(),
+          })
+          .passthrough(),
+      )
       .optional(),
     messages: z.array(messageSchema).optional(),
     statuses: z.array(statusSchema).optional(),
@@ -106,6 +129,7 @@ const echoSchema = z
   .object({
     id: z.string().min(1),
     to: z.string().min(1).optional(),
+    to_user_id: z.string().min(1).optional(),
     timestamp: z.union([z.string().regex(/^\d+$/), z.number().int()]),
     type: z.string(),
     text: z.object({ body: z.string() }).optional(),
@@ -159,7 +183,7 @@ const historyValueSchema = z
               z
                 .object({
                   id: z.string().optional(),
-                  context: z.object({ wa_id: z.string().optional() }).passthrough().optional(),
+                  context: z.object({ wa_id: z.string().optional(), user_id: z.string().optional() }).passthrough().optional(),
                   messages: z.array(historyMessageSchema).default([]),
                 })
                 .passthrough(),
@@ -262,7 +286,28 @@ const toIso = (unixSeconds: string | number) => {
 
 type WaMessage = z.infer<typeof messageSchema>;
 
-function toMessageEvent(msg: WaMessage, phoneNumberId: string, displayName: string | undefined): ParsedEvent {
+/** Perfil del cliente que trae `contacts[]` (nombre, usuario e id de usuario de WhatsApp). */
+type ContactInfo = { name?: string; username?: string; userId?: string };
+
+/**
+ * Quién escribió. Se identifica por el teléfono si viene (como hasta ahora) y, si no, por el
+ * id de usuario de WhatsApp: con nombres de usuario, Meta puede no mandar el número.
+ */
+function customerFrom(phone: string | undefined, userId: string | undefined, info: ContactInfo | undefined): ParsedEvent['from'] | null {
+  const id = userId ?? info?.userId;
+  const externalUserId = phone ?? id;
+  if (!externalUserId) return null;
+  return {
+    externalUserId,
+    ...(phone ? { phone } : {}),
+    ...(id ? { userId: id } : {}),
+    ...(info?.name ? { displayName: info.name } : {}),
+    ...(info?.username ? { username: info.username } : {}),
+  };
+}
+
+function toMessageEvent(msg: WaMessage, phoneNumberId: string, info: ContactInfo | undefined): ParsedEvent {
+  const from = customerFrom(msg.from, msg.from_user_id, info);
   const base: ParsedEvent = {
     channel: 'whatsapp',
     channelExternalAccountId: phoneNumberId,
@@ -270,9 +315,23 @@ function toMessageEvent(msg: WaMessage, phoneNumberId: string, displayName: stri
     externalMessageId: msg.id,
     kind: 'message',
     occurredAt: toIso(msg.timestamp),
-    from: { externalUserId: msg.from, phone: msg.from, ...(displayName ? { displayName } : {}) },
+    ...(from ? { from } : {}),
     ...(msg.context?.id ? { replyTo: { externalMessageId: msg.context.id } } : {}),
   };
+  if (!from) return { ...base, kind: 'unsupported', unsupportedType: 'sin_remitente' };
+
+  // El cliente cambió de número o de id de usuario: se actualiza su identidad, no es un mensaje.
+  if (msg.type === 'system' && msg.system) {
+    const s = msg.system;
+    const newPhone = digits(s.wa_id ?? s.new_wa_id) || undefined;
+    if ((s.type === 'user_changed_number' || s.type === 'customer_changed_number') && (newPhone || s.user_id)) {
+      return { ...base, kind: 'identity', identity: { ...(newPhone ? { newPhone } : {}), ...(s.user_id ? { newUserId: s.user_id } : {}), ...(s.previous_user_id ? { previousUserId: s.previous_user_id } : {}) } };
+    }
+    if (s.type === 'user_changed_user_id' && s.user_id && s.previous_user_id) {
+      return { ...base, kind: 'identity', identity: { newUserId: s.user_id, previousUserId: s.previous_user_id } };
+    }
+    return { ...base, kind: 'unsupported', unsupportedType: `system:${s.type ?? 'desconocido'}` };
+  }
 
   if (msg.type === 'text' && msg.text) return { ...base, text: msg.text.body };
 
@@ -359,10 +418,11 @@ function toEchoEvent(echo: WaEcho, phoneNumberId: string): ParsedEvent {
   // Editar o borrar desde la app: se aplica al mensaje original (que ya ubica al cliente).
   const edit = toEdit(echo, `echo:${echo.id}`, true);
   if (edit) return { ...base, ...edit };
-  // Sin teléfono no se puede ubicar al cliente.
-  if (!echo.to) return { ...base, kind: 'unsupported', unsupportedType: 'echo_sin_destinatario' };
+  // Sin teléfono ni id de usuario no se puede ubicar al cliente.
+  const to = customerFrom(echo.to, echo.to_user_id, undefined);
+  if (!to) return { ...base, kind: 'unsupported', unsupportedType: 'echo_sin_destinatario' };
 
-  const withTo: ParsedEvent = { ...base, to: { externalUserId: echo.to, phone: echo.to } };
+  const withTo: ParsedEvent = { ...base, to };
   if (echo.type === 'text' && echo.text) return { ...withTo, text: echo.text.body };
   const media = toMediaRefs(echo);
   if (media) return { ...withTo, media, ...(media[0]!.caption ? { text: media[0]!.caption } : {}) };
@@ -403,12 +463,20 @@ function toHistoryEvents(value: z.infer<typeof historyValueSchema>): ParsedEvent
     }
     const progress = chunk.metadata?.progress ?? 0;
     for (const thread of chunk.threads ?? []) {
-      // Sin teléfono (cliente con solo nombre de usuario) no hay cómo ubicarlo: se omite.
-      const customer = digits(thread.id ?? thread.context?.wa_id);
+      // El chat se identifica por el teléfono del cliente o, si no lo comparte (nombre de
+      // usuario), por su id de usuario de WhatsApp.
+      const rawId = thread.id ?? thread.context?.wa_id;
+      const threadUserId = rawId && WHATSAPP_USER_ID_RE.test(rawId) ? rawId : thread.context?.user_id;
+      const phoneDigits = rawId && !WHATSAPP_USER_ID_RE.test(rawId) ? digits(rawId) : digits(thread.context?.wa_id);
+      const customer = phoneDigits || threadUserId || '';
       if (!customer || customer === businessPhone) continue;
       const messages: HistoryMessage[] = thread.messages.map((m) => {
         // El cliente trae from_user_id; si no, se compara el remitente con su teléfono.
-        const fromBusiness = m.from_user_id ? false : m.from ? digits(m.from) !== customer : true;
+        const fromBusiness = m.from_user_id
+          ? Boolean(threadUserId) && m.from_user_id !== threadUserId
+          : m.from
+            ? digits(m.from) !== phoneDigits
+            : true;
         const media = toMediaRefs(m);
         const text = m.type === 'text' ? m.text?.body : media?.[0]?.caption;
         return {
@@ -434,7 +502,7 @@ function toHistoryEvents(value: z.infer<typeof historyValueSchema>): ParsedEvent
         externalEventId: `history:${customer}:${digest}`,
         kind: 'history',
         occurredAt: last.occurredAt,
-        from: { externalUserId: customer, phone: customer },
+        from: { externalUserId: customer, ...(phoneDigits ? { phone: phoneDigits } : {}), ...(threadUserId ? { userId: threadUserId } : {}) },
         history: { progress, messages },
       });
     }
@@ -564,10 +632,20 @@ export function parseWhatsAppWebhook(body: unknown): ParsedEvent[] {
       if (!value.success) continue;
 
       const phoneNumberId = value.data.metadata.phone_number_id;
-      const names = new Map((value.data.contacts ?? []).map((c) => [c.wa_id, c.profile?.name]));
+      // Perfil de cada remitente, por teléfono y por id de usuario (el teléfono puede faltar).
+      const names = new Map<string, ContactInfo>();
+      for (const c of value.data.contacts ?? []) {
+        const info: ContactInfo = {
+          ...(c.profile?.name ? { name: c.profile.name } : {}),
+          ...(c.profile?.username ? { username: c.profile.username } : {}),
+          ...(c.user_id ? { userId: c.user_id } : {}),
+        };
+        if (c.wa_id) names.set(c.wa_id, info);
+        if (c.user_id) names.set(c.user_id, info);
+      }
 
       for (const msg of value.data.messages ?? []) {
-        events.push(toMessageEvent(msg, phoneNumberId, names.get(msg.from)));
+        events.push(toMessageEvent(msg, phoneNumberId, (msg.from && names.get(msg.from)) || (msg.from_user_id ? names.get(msg.from_user_id) : undefined)));
       }
 
       for (const st of value.data.statuses ?? []) {

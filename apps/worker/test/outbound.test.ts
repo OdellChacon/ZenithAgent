@@ -218,6 +218,28 @@ describe.skipIf(!hasDb)('envíos por canal, archivos del asesor y token de Meta'
     expect(cache).toEqual([{ external_media_id: 'MEDIA-NUEVO' }]);
   });
 
+  it('WhatsApp: la plantilla con foto sube la foto elegida y la manda en el encabezado', async () => {
+    const p = await pending(t.channelAccountId, 'whatsapp', '584141110021', { kind: 'template', name: 'promo_foto', language: 'es', bodyParams: [], author: 'agent' }, 40);
+    const fileId = await addFile(p.conv, 'image', 'image/jpeg', 'oferta.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    await owner.query(`UPDATE outbound_messages SET payload = jsonb_set(payload, '{headerFileId}', to_jsonb($2::text)) WHERE id = $1`, [p.out, fileId]);
+    const g = graph((url) => (url.endsWith('/media') ? { body: { id: 'MEDIA-OFERTA' } } : { body: { messages: [{ id: 'wamid.TPLF' }] } }));
+    expect(await processOutboundMessage(deps(g.fetchFn), { tenantId: t.tenantId, outboundMessageId: p.out })).toEqual({ result: 'sent', externalMessageId: 'wamid.TPLF' });
+    expect(g.calls.map((c) => c.url.split('/').at(-1))).toEqual(['media', 'messages']);
+    expect(g.calls[1]!.body).toMatchObject({
+      type: 'template',
+      template: { name: 'promo_foto', components: [{ type: 'header', parameters: [{ type: 'image', image: { id: 'MEDIA-OFERTA' } }] }] },
+    });
+  });
+
+  it('Messenger: las opciones del bot van como respuestas rápidas', async () => {
+    const p = await pending(messengerId, 'messenger', '24680021', { kind: 'options', text: '¿Para qué espacio es?', options: ['Baño', 'Cocina'], author: 'bot' });
+    const g = graph(() => ({ body: { message_id: 'm_opts' } }));
+    expect(await processOutboundMessage(deps(g.fetchFn), { tenantId: t.tenantId, outboundMessageId: p.out })).toMatchObject({ result: 'sent' });
+    expect(g.calls[0]!.body).toMatchObject({
+      message: { text: '¿Para qué espacio es?', quick_replies: [{ content_type: 'text', title: 'Baño' }, { content_type: 'text', title: 'Cocina' }] },
+    });
+  });
+
   it('Messenger: el catálogo va como archivo por la página', async () => {
     const catalogId = (
       await owner.query<{ id: string }>(

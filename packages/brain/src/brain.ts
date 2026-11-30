@@ -36,6 +36,8 @@ export interface BrainResult {
   storefront?: boolean;
   /** Catálogos a enviar antes del texto (solo si el negocio lo permite). */
   catalogs?: { catalogId: string; title: string }[];
+  /** Opciones para tocar debajo del último mensaje. */
+  options?: string[];
   usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number };
   iterations: number;
   stopReason: string | null;
@@ -192,6 +194,8 @@ export async function runBrainTurn(params: {
       ...(effects.stopFollowups ? { stopFollowups: true } : {}),
       ...(effects.storefront ? { storefront: true } : {}),
       ...(effects.catalogs?.length ? { catalogs: effects.catalogs } : {}),
+      // Con un pase a asesor no se ofrecen opciones: el bot ya no va a contestar.
+      ...(effects.options?.length && !effects.handoff ? { options: effects.options } : {}),
       usage,
       iterations,
       stopReason,

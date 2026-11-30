@@ -308,6 +308,9 @@
       <button id="reset" type="button" class="ghost" title="Empieza una conversación nueva con otro número">Nuevo cliente</button>
     </div>
     <div class="meta-line">Número simulado: <code id="number"></code></div>
+    <label class="meta-line" style="display:flex;gap:8px;align-items:center;cursor:pointer">
+      <input id="hide-number" type="checkbox"> Oculta su número (usa nombre de usuario, solo WhatsApp)
+    </label>
 
     <div class="label">Estado</div>
     <div class="status"><span id="dot" class="dot"></span><span id="conn">Conectando…</span></div>
@@ -907,9 +910,21 @@
   fitDevice();
   $('name').addEventListener('change', (e) => { state.name = e.target.value.trim() || 'Cliente de prueba'; save(); });
   $('reset').addEventListener('click', () => {
-    state = { ...state, number: randomNumber(), messages: [] };
-    pending = 0; save(); renderAll(); connect(); updateConn();
+    state = { ...state, number: randomNumber(), messages: [], hideNumber: false };
+    pending = 0; save(); renderAll(); connect(); updateConn(); syncUsername();
   });
+
+  // Cliente con nombre de usuario: WhatsApp no le muestra su número al negocio.
+  function syncUsername() {
+    $('hide-number').checked = Boolean(state.hideNumber);
+    const username = state.hideNumber ? (state.name || 'cliente').toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 30) || 'cliente.prueba' : null;
+    void fetch('/api/sim/username', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ from: state.number, username: username && username.length >= 3 ? username : (username ? 'cliente.prueba' : null) }),
+    }).catch(() => undefined);
+  }
+  $('hide-number').addEventListener('change', (e) => { state.hideNumber = e.target.checked; save(); syncUsername(); });
+  syncUsername();
 
   const tick = () => { $('clock').textContent = new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit', hour12: false }); };
   tick(); setInterval(tick, 15000);

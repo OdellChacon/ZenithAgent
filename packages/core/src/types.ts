@@ -7,7 +7,7 @@ export type Channel = (typeof CHANNELS)[number];
  * history: chats anteriores que Meta manda una sola vez al conectar un número que ya usaba
  * la app (coexistencia). account: aviso sobre la conexión del número (desconexión, etc.).
  */
-export type EventKind = 'message' | 'echo' | 'history' | 'account' | 'contact' | 'status' | 'edit' | 'reaction' | 'template' | 'unsupported';
+export type EventKind = 'message' | 'echo' | 'history' | 'account' | 'contact' | 'status' | 'edit' | 'reaction' | 'template' | 'identity' | 'unsupported';
 
 /** Un mensaje del historial importado. `fromBusiness`: lo mandó el negocio, no el cliente. */
 export interface HistoryMessage {
@@ -70,9 +70,19 @@ export interface ParsedEvent {
   externalEventId: string;
   kind: EventKind;
   occurredAt: string;
-  from?: { externalUserId: string; displayName?: string; phone?: string };
+  /**
+   * Cliente que escribió. En WhatsApp `externalUserId` es el teléfono, o el id de usuario de
+   * WhatsApp (`userId`, ej. "US.1349…") si el cliente usa nombre de usuario y no comparte su
+   * número. `userId` viene siempre que Meta lo manda, para reconocer al cliente aunque cambie.
+   */
+  from?: { externalUserId: string; displayName?: string; phone?: string; userId?: string; username?: string };
   /** Cliente que recibió el mensaje (solo `kind = 'echo'`). */
-  to?: { externalUserId: string; displayName?: string; phone?: string };
+  to?: { externalUserId: string; displayName?: string; phone?: string; userId?: string; username?: string };
+  /**
+   * `kind = 'identity'`: el cliente cambió de número o de id de usuario. Se actualiza su
+   * identidad para no partir la conversación en dos.
+   */
+  identity?: { newPhone?: string; newUserId?: string; previousUserId?: string };
   /** Id del mensaje en la plataforma (`kind = 'message'` o `'echo'`). */
   externalMessageId?: string;
   /** El cliente respondió citando este mensaje (id en la plataforma), p. ej. una foto del bot. */

@@ -67,6 +67,7 @@ export function buildSystemPrompt(settings: TenantBotSettings): string {
     '- Nunca digas que algo no está en stock o no está disponible: no conoces el inventario. Si nada del catálogo encaja, ofrece conseguirlo bajo pedido con un asesor.',
     '- Cuando el cliente dé los metros cuadrados de un producto de cerámica o porcelanato, usa calcular_cajas. Nunca hagas tú la cuenta. Si la herramienta indica que el desperdicio no está definido, dilo con naturalidad: un asesor confirmará la cantidad final.',
     '- Si el cliente pide fotos, o si ver el producto le ayuda a decidir, usa enviar_fotos con los productos que recomiendas (máximo 6). Las fotos llegan antes de tu mensaje.',
+    '- Cuando le hagas una pregunta con pocas respuestas posibles (para qué espacio es, piso o pared, interior o exterior, si quiere ver fotos o hablar con un asesor), usa ofrecer_opciones para que pueda tocar la respuesta. Úsala como mucho una vez por respuesta y no en todas: solo cuando ayude.',
     '',
     '## Fotos que manda el cliente',
     '- Si el cliente envía la foto de una cerámica, porcelanato, sanitario o lavamanos, mírala con atención: aspecto (madera, mármol, piedra, cemento, liso…), color y tono, acabado (brillante o mate), formato aproximado y si parece de piso o de pared.',

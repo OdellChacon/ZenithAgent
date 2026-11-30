@@ -181,6 +181,32 @@ export async function sendMetaText(config: MetaSendConfig, to: string, text: str
   return sendParts(config, to, parts, opts);
 }
 
+/** Respuestas rápidas de Messenger e Instagram (Meta): hasta 13, títulos de hasta 20 caracteres. */
+export const META_QUICK_REPLIES = { max: 13, title: 20 };
+
+/**
+ * Texto con respuestas rápidas para tocar. Si el texto no entra en un mensaje, las opciones van
+ * en el último trozo. El cliente toca una y llega como texto con el título de la opción.
+ */
+export async function sendMetaQuickReplies(
+  config: MetaSendConfig,
+  to: string,
+  text: string,
+  options: string[],
+  opts: MetaSendOptions = {},
+): Promise<SendResult> {
+  checkRecipient(to);
+  const parts = textParts(text, config.channel);
+  if (!parts.length) throw new MetaSendError('El mensaje está vacío');
+  const quick = options
+    .map((o) => o.trim())
+    .filter(Boolean)
+    .slice(0, META_QUICK_REPLIES.max)
+    .map((o, i) => ({ content_type: 'text', title: o.slice(0, META_QUICK_REPLIES.title), payload: `opcion:${i + 1}` }));
+  if (quick.length) parts[parts.length - 1] = { ...parts[parts.length - 1]!, quick_replies: quick } as { text: string };
+  return sendParts(config, to, parts, opts);
+}
+
 export type MetaAttachmentType = 'image' | 'video' | 'audio' | 'file';
 
 /** Sube un archivo para mandarlo después por su attachment_id (reutilizable). */
