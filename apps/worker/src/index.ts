@@ -6,6 +6,7 @@ import {
   BRAIN_DEBOUNCE_MS,
   INBOUND_MAX_ATTEMPTS,
   parseMasterKey,
+  productImageUrl,
   QUEUES,
   TEMPLATE_PROBLEM_EVENTS,
   tenantEventsChannel,
@@ -29,6 +30,7 @@ import { createLogMailer, createSmtpMailer } from './mailer.js';
 import { aiEnvShape, buildLlm } from './llm-provider.js';
 import { purgeExpiredConversations } from './retention.js';
 import { autoReplyComment } from './comments.js';
+import { renewTikTokTokens } from './tiktok-tokens.js';
 
 const env = z
   .object({
@@ -38,6 +40,14 @@ const env = z
     META_GRAPH_API_VERSION: z.string().regex(/^v\d+\.\d+$/, 'Usa la forma vNN.N'),
     // Solo para pruebas locales contra un simulador de Graph API.
     META_GRAPH_BASE_URL: z.string().url().optional(),
+    // TikTok (Business Messaging API). TIKTOK_API_BASE_URL solo para el simulador en local.
+    TIKTOK_APP_ID: z.string().min(1).optional(),
+    TIKTOK_APP_SECRET: z.string().min(1).optional(),
+    TIKTOK_API_BASE_URL: z.string().url().optional(),
+    // Url pública del gateway y secreto para firmar las fotos del carrusel (Messenger e Instagram).
+    PUBLIC_BASE_URL: z.string().url().optional(),
+    MEDIA_URL_SECRET: z.string().min(32, 'MEDIA_URL_SECRET debe tener al menos 32 caracteres').optional(),
+    ENCRYPTION_MASTER_KEY_ID: z.string().min(1).optional(),
     // Ruta de ffmpeg para convertir las notas de voz (por defecto, el del PATH).
     FFMPEG_PATH: z.string().min(1).optional(),
     ...aiEnvShape,
@@ -55,6 +65,14 @@ const env = z
   .parse(process.env);
 
 const log = pino({ level: env.LOG_LEVEL });
+
+/** Url firmada de una foto del catálogo (carrusel). Sin url pública configurada, no hay carrusel. */
+const publicImageUrl =
+  env.PUBLIC_BASE_URL && env.MEDIA_URL_SECRET
+    ? (tenantId: string, imageId: string) => productImageUrl(env.PUBLIC_BASE_URL!, env.MEDIA_URL_SECRET!, tenantId, imageId)
+    : undefined;
+if (!publicImageUrl) log.warn('PUBLIC_BASE_URL o MEDIA_URL_SECRET sin configurar: en Messenger e Instagram las fotos van sueltas, sin carrusel');
+const tiktokApi = env.TIKTOK_API_BASE_URL ? { tiktokApiBaseUrl: env.TIKTOK_API_BASE_URL } : {};
 
 const { llm, model, audio } = buildLlm(env, (msg) => log.warn(msg));
 const pool = createPool(env.DATABASE_URL);
@@ -114,6 +132,10 @@ const inboundWorker = new Worker<InboundJobData>(
       await publish(outcome.tenantId, { type: 'message.new', conversationId: outcome.conversationId, direction: 'out', author: 'agent' });
       await publish(outcome.tenantId, { type: 'conversation.updated', conversationId: outcome.conversationId });
     }
+    // "Leído" (Messenger, Instagram, TikTok) o de dónde llegó el cliente: el panel lo muestra en vivo.
+    if ((outcome.result === 'status' && outcome.updated > 0 && outcome.conversationId) || (outcome.result === 'referral' && outcome.conversationId)) {
+      await publish(outcome.tenantId, { type: 'conversation.updated', conversationId: outcome.conversationId! });
+    }
     if (outcome.result === 'edited' && outcome.conversationId) {
       await publish(outcome.tenantId, { type: 'conversation.updated', conversationId: outcome.conversationId });
     }
@@ -130,6 +152,7 @@ const inboundWorker = new Worker<InboundJobData>(
             masterKey,
             graphApiVersion: env.META_GRAPH_API_VERSION,
             ...(env.META_GRAPH_BASE_URL ? { graphBaseUrl: env.META_GRAPH_BASE_URL } : {}),
+            ...tiktokApi,
           },
           outcome.tenantId,
           outcome.commentId,
@@ -205,8 +228,10 @@ const brainWorker = new Worker<BrainJobData>(
           graphApiVersion: env.META_GRAPH_API_VERSION,
           ...(env.META_GRAPH_BASE_URL ? { graphBaseUrl: env.META_GRAPH_BASE_URL } : {}),
           ...(env.FFMPEG_PATH ? { ffmpegPath: env.FFMPEG_PATH } : {}),
+          ...tiktokApi,
           log: (msg, data) => log.warn(data, msg),
         },
+        carousel: Boolean(publicImageUrl),
         ...(audio ? { voice: { llm, model, ...(env.FFMPEG_PATH ? { ffmpegPath: env.FFMPEG_PATH } : {}) } } : {}),
       },
       job.data,
@@ -253,6 +278,8 @@ const outboundWorker = new Worker<OutboundJobData>(
         masterKey,
         graphApiVersion: env.META_GRAPH_API_VERSION,
         ...(env.META_GRAPH_BASE_URL ? { graphBaseUrl: env.META_GRAPH_BASE_URL } : {}),
+        ...tiktokApi,
+        ...(publicImageUrl ? { productImageUrl: publicImageUrl } : {}),
       },
       job.data,
     );
@@ -360,6 +387,32 @@ async function healthTick() {
 const healthTimer = setInterval(healthTick, 60 * 60_000);
 void healthTick();
 
+/** Renovación del acceso a TikTok (el token dura un día). Cada hora; sin app de TikTok, nada. */
+let tiktokRunning = false;
+async function tiktokTick() {
+  if (tiktokRunning || !env.TIKTOK_APP_ID || !env.TIKTOK_APP_SECRET) return;
+  tiktokRunning = true;
+  try {
+    const findings = await renewTikTokTokens({
+      pool,
+      masterKey,
+      ...(env.ENCRYPTION_MASTER_KEY_ID ? { masterKeyId: env.ENCRYPTION_MASTER_KEY_ID } : {}),
+      app: { appId: env.TIKTOK_APP_ID, appSecret: env.TIKTOK_APP_SECRET, ...(env.TIKTOK_API_BASE_URL ? { apiBaseUrl: env.TIKTOK_API_BASE_URL } : {}) },
+      log: (msg, data) => log.warn(data, msg),
+    });
+    for (const f of findings) {
+      if (f.state === 'renewed') log.info({ channelAccountId: f.channelAccountId }, 'acceso a TikTok renovado');
+      else await alertCredentials(f.tenantId, f.channelAccountId, f.state);
+    }
+  } catch (err) {
+    log.error({ err: (err as Error).message }, 'falló la renovación del acceso a TikTok');
+  } finally {
+    tiktokRunning = false;
+  }
+}
+const tiktokTimer = setInterval(tiktokTick, 60 * 60_000);
+void tiktokTick();
+
 /**
  * Limpieza de los eventos de Meta ya procesados con más de 30 días (ver purgeOldWebhookEvents).
  * La política de privacidad cuenta con esto. Cada hora; casi siempre no hay nada que borrar.
@@ -401,6 +454,7 @@ const shutdown = async () => {
   clearInterval(sweepTimer);
   clearInterval(followupTimer);
   clearInterval(healthTimer);
+  clearInterval(tiktokTimer);
   clearInterval(purgeTimer);
   await Promise.all([inboundWorker.close(), brainWorker.close(), outboundWorker.close(), notifyWorker.close()]);
   await Promise.all([inboundQueue.close(), brainQueue.close(), outboundQueue.close(), notifyQueue.close()]);

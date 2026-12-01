@@ -78,6 +78,8 @@ export interface Message {
   story: { kind: 'reply' | 'mention'; url?: string } | null;
   /** Respuesta privada a un comentario de Instagram. */
   commentReply: { commentText: string } | null;
+  /** Carrusel de productos (Messenger e Instagram): las fotos en orden, con su nombre. */
+  carousel?: { imageId: string; title: string }[] | null;
   /** Mensaje que citó el cliente al responder; body null si se borró. */
   replyTo: {
     id: string;
@@ -101,7 +103,38 @@ export interface ConversationDetail {
   agentPhoneAt: string | null;
   window: { state: WindowState; expiresAt: string | null };
   handoff: { reason: string; summary: string | null; requestedAt: string; takenAt: string | null; returnedAt: string | null } | null;
+  /** De dónde llegó el cliente (anuncio, enlace o publicación), si la plataforma lo avisó. */
+  referral?: Referral | null;
   messages: Message[];
+}
+
+export interface Referral {
+  source: 'ad' | 'link' | 'post' | 'other';
+  adTitle: string | null;
+  adId: string | null;
+  ref: string | null;
+  photoUrl: string | null;
+  prefilled: string | null;
+}
+
+export interface ReferralSummary {
+  days: number;
+  total: number;
+  withReferral: number;
+  items: { source: Referral['source']; label: string | null; adId: string | null; ref: string | null; count: number; lastAt: string }[];
+}
+
+export interface MessengerWelcome {
+  getStarted: boolean;
+  greeting: string;
+  menu: string[];
+  limits?: { greetingMax: number; menuMax: number; menuTitleMax: number };
+}
+
+export interface TikTokSignup {
+  enabled: boolean;
+  canConnect: boolean;
+  simulated?: boolean;
 }
 
 export interface ContactSummary {
@@ -169,7 +202,10 @@ export interface MetaPage {
 
 export interface SocialComment {
   id: string;
+  channel: 'instagram' | 'messenger' | 'tiktok';
   author: string | null;
+  /** Facebook da el nombre de quien comentó, no un usuario. */
+  authorName?: string | null;
   text: string | null;
   mediaType: string | null;
   at: string;
@@ -177,13 +213,26 @@ export interface SocialComment {
   canReply: boolean;
   reply: { text: string; at: string | null; by: string } | null;
   error: string | null;
+  /** Respuesta pública debajo del comentario (Instagram y Facebook). */
+  canReplyPublic?: boolean;
+  publicReply?: { text: string; at: string | null; by: string } | null;
+  publicError?: string | null;
+  hidden?: boolean;
+  canHide?: boolean;
   conversationId: string | null;
   account: string | null;
 }
 
+export interface CommentSettings {
+  autoReply: boolean;
+  replyText: string;
+  publicReply: boolean;
+  publicReplyText: string;
+}
+
 export interface CommentsResponse {
   canManage: boolean;
-  settings: { autoReply: boolean; replyText: string };
+  settings: CommentSettings;
   items: SocialComment[];
 }
 
@@ -403,10 +452,18 @@ export const api = {
     }),
   iceBreakers: (accountId: string) => request<{ items: { question: string; payload: string }[]; max: number; questionMax: number }>('GET', `/channels/${accountId}/ice-breakers`),
   setIceBreakers: (accountId: string, items: string[]) => request<{ ok: true }>('PUT', `/channels/${accountId}/ice-breakers`, { items }),
-  comments: () => request<CommentsResponse>('GET', '/comments'),
-  setCommentSettings: (s: { autoReply: boolean; replyText: string }) => request<{ ok: true }>('PUT', '/comments/settings', s),
+  comments: (channel?: 'instagram' | 'messenger' | 'tiktok') => request<CommentsResponse>('GET', `/comments${channel ? `?channel=${channel}` : ''}`),
+  setCommentSettings: (s: CommentSettings) => request<{ ok: true }>('PUT', '/comments/settings', s),
   replyComment: (id: string, text: string) => request<{ ok: true }>('POST', `/comments/${id}/reply`, { text }),
+  replyCommentPublic: (id: string, text: string) => request<{ ok: true }>('POST', `/comments/${id}/public-reply`, { text }),
+  hideComment: (id: string, hidden: boolean) => request<{ ok: true }>('POST', `/comments/${id}/hide`, { hidden }),
   ignoreComment: (id: string) => request<{ ok: true }>('POST', `/comments/${id}/ignore`),
+  welcome: (accountId: string) => request<MessengerWelcome>('GET', `/channels/${accountId}/welcome`),
+  setWelcome: (accountId: string, w: { getStarted: boolean; greeting: string; menu: string[] }) => request<{ ok: true }>('PUT', `/channels/${accountId}/welcome`, w),
+  referrals: (channel: string, days = 30) => request<ReferralSummary>('GET', `/referrals?channel=${channel}&days=${days}`),
+  tiktokSignup: () => request<TikTokSignup>('GET', '/channels/tiktok/signup'),
+  tiktokStart: () => request<{ url?: string; simulated?: boolean; state?: string }>('POST', '/channels/tiktok/start'),
+  tiktokConnect: (code: string, state: string) => request<{ ok: true; id: string; warnings: string[] }>('POST', '/channels/tiktok/connect', { code, state }),
   /** Crea un mensaje predefinido (plantilla) y lo manda a revisión de WhatsApp. */
   createTemplate: (t: NewTemplateInput, image?: File) => {
     const form = new FormData();

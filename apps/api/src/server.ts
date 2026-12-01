@@ -30,15 +30,29 @@ import {
   getIceBreakers,
   ICE_BREAKER_QUESTION_MAX,
   ICE_BREAKERS_MAX,
+  getMessengerWelcome,
+  hideComment,
   listManagedPages,
+  MESSENGER_WELCOME,
   META_LOGIN_SCOPES,
   META_MAX_IMAGE_BYTES,
-  sendInstagramPrivateReply,
+  replyToCommentPublicly,
+  sendPrivateReply,
   setIceBreakers,
+  setMessengerWelcome,
   subscribePage,
 } from '@zenith/channel-meta';
+import {
+  buildTikTokAuthUrl,
+  downloadTikTokMedia,
+  exchangeTikTokCode,
+  sendTikTokCommentReply,
+  TIKTOK_REQUIRED_SCOPES,
+  type TikTokSendConfig,
+} from '@zenith/channel-tiktok';
 import { agentFileSpec, sniffFile, AGENT_FILE_MAX_BYTES, CATALOG_MAX_BYTES, catalogSendLimit } from './files.js';
 import {
+  COMMENT_PUBLIC_REPLY_DEFAULT,
   COMMENT_REPLY_DEFAULT,
   COMMENT_REPLY_WINDOW_MS,
   decryptCredentials,
@@ -86,7 +100,25 @@ export interface ApiDeps {
   graph?: { graphApiVersion: string; graphBaseUrl?: string; masterKey: Buffer; fetch?: typeof fetch };
   /** Alta de números con el registro insertado de Meta. Sin esto, el panel no ofrece conectar. */
   whatsappSignup?: WhatsAppSignupConfig;
+  /** TikTok Business Messaging API. Sin esto, el panel no ofrece conectar TikTok. */
+  tiktok?: TikTokConfig;
   now?: () => Date;
+}
+
+export interface TikTokConfig {
+  appId: string;
+  appSecret: string;
+  /** "TikTok account holder authorization URL" de la app (portal de desarrolladores). */
+  authUrl?: string;
+  /** Redirect URL registrada en la app: la página /tiktok/conectar del panel. */
+  redirectUri?: string;
+  /** Solo para el simulador local. */
+  apiBaseUrl?: string;
+  masterKey: Buffer;
+  masterKeyId?: string;
+  /** Simulador local: se conecta la cuenta de prueba sin abrir TikTok. */
+  simulated?: boolean;
+  fetch?: typeof fetch;
 }
 
 export interface WhatsAppSignupConfig {
@@ -285,7 +317,7 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
   async function loadConversation(c: PoolClient, id: string) {
     const { rows } = await c.query(
       `SELECT c.id, c.mode, c.status, c.assigned_user_id, u.name AS assigned_name, c.last_inbound_at, c.window_expires_at, c.agent_active_at,
-              ct.id AS contact_id, ct.name AS contact_name, ct.phone AS contact_phone, ct.tags AS contact_tags, ca.channel,
+              c.referral, ct.id AS contact_id, ct.name AS contact_name, ct.phone AS contact_phone, ct.tags AS contact_tags, ca.channel,
               (SELECT ci.external_user_id FROM contact_identities ci
                 WHERE ci.contact_id = c.contact_id AND ci.channel = ca.channel LIMIT 1) AS recipient,
               (SELECT ci.profile->>'username' FROM contact_identities ci
@@ -307,6 +339,7 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           last_inbound_at: Date | null;
           window_expires_at: Date | null;
           agent_active_at: Date | null;
+          referral: Record<string, string> | null;
           contact_id: string;
           contact_name: string | null;
           contact_phone: string | null;
@@ -366,6 +399,17 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
       assignedTo: conv.assigned_user_id ? { id: conv.assigned_user_id, name: conv.assigned_name } : null,
       /** Cuándo escribió por última vez un asesor desde la app de WhatsApp Business. */
       agentPhoneAt: conv.agent_active_at,
+      /** De dónde llegó el cliente (anuncio, enlace, publicación), si la plataforma lo avisó. */
+      referral: conv.referral
+        ? {
+            source: conv.referral.source ?? 'other',
+            adTitle: conv.referral.adTitle ?? null,
+            adId: conv.referral.adId ?? null,
+            ref: conv.referral.ref ?? null,
+            photoUrl: conv.referral.photoUrl ?? null,
+            prefilled: conv.referral.prefilled ?? null,
+          }
+        : null,
       window: {
         // Lo que puede hacer un asesor ahora: FREE = texto libre; fuera de eso, no se puede escribir.
         state: windowState({ channel: conv.channel, lastInboundAt: conv.last_inbound_at, now: now(), author: 'agent' }),
@@ -395,6 +439,11 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           : null,
         // Respuesta privada a un comentario de Instagram (con el comentario original).
         commentReply: Array.isArray(m.attachments) && m.attachments[0]?.commentReply ? { commentText: (m.attachments[0].commentText as string) ?? '' } : null,
+        // Carrusel de productos (Messenger e Instagram): todas las fotos, en orden.
+        carousel:
+          Array.isArray(m.attachments) && m.attachments.length > 1 && m.attachments[0]?.carousel
+            ? (m.attachments as { productImageId?: string; title?: string }[]).flatMap((a) => (a.productImageId ? [{ imageId: a.productImageId, title: a.title ?? '' }] : []))
+            : null,
         // Opciones para tocar que el bot puso debajo del mensaje (botones o lista).
         options: Array.isArray(m.attachments) && Array.isArray(m.attachments[0]?.options) ? (m.attachments[0].options as string[]) : null,
         // Reacción del cliente a este mensaje (emoji), si la dejó.
@@ -440,7 +489,9 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
   const windowClosedMessage = (channel: Channel) =>
     channel === 'whatsapp'
       ? 'Pasaron más de 24 h desde el último mensaje del cliente: WhatsApp solo permite plantillas aprobadas.'
-      : 'Pasaron más de 7 días desde el último mensaje del cliente: Meta no deja escribirle hasta que vuelva a escribir.';
+      : channel === 'tiktok'
+        ? 'Pasaron más de 48 h desde el último mensaje del cliente: TikTok no deja escribirle hasta que vuelva a escribir.'
+        : 'Pasaron más de 7 días desde el último mensaje del cliente: Meta no deja escribirle hasta que vuelva a escribir.';
 
   /** Solo quien tiene la conversación (o un administrador) puede actuar sobre ella. */
   const canAct = (u: SessionUser, assigned: string | null) => assigned === u.userId || u.role !== 'agent';
@@ -1348,12 +1399,19 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
    */
   app.get<{ Params: { id: string } }>('/api/v1/messages/:id/media', async (req, reply) => {
     if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Archivo no encontrado');
-    const g = deps.graph;
-    if (!g) return err(reply, 503, 'not_configured', 'El servidor no tiene configurado el acceso a Meta');
     const row = await tenant(req, async (c) =>
       (
-        await c.query<{ attachments: unknown; type: string; channel: Channel; account_id: string; credentials_enc: Buffer | null }>(
-          `SELECT m.attachments, m.type, ca.channel, ca.id AS account_id, ca.credentials_enc
+        await c.query<{
+          attachments: unknown;
+          type: string;
+          channel: Channel;
+          account_id: string;
+          credentials_enc: Buffer | null;
+          external_message_id: string | null;
+          recipient: string | null;
+        }>(
+          `SELECT m.attachments, m.type, ca.channel, ca.id AS account_id, ca.credentials_enc, m.external_message_id,
+                  (SELECT ci.external_user_id FROM contact_identities ci WHERE ci.contact_id = c.contact_id AND ci.channel = ca.channel LIMIT 1) AS recipient
              FROM messages m JOIN conversations c ON c.id = m.conversation_id JOIN channel_accounts ca ON ca.id = c.channel_account_id
             WHERE m.id = $1 AND m.deleted_at IS NULL`,
           [req.params.id],
@@ -1364,6 +1422,27 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     const mediaType = typeof a?.type === 'string' ? a.type : row?.type;
     const limits = mediaType ? CUSTOMER_MEDIA_LIMITS[mediaType] : undefined;
     if (!row || !a || !limits) return err(reply, 404, 'not_found', 'Archivo no encontrado');
+    // TikTok: el archivo se pide con la cuenta, la conversación y el mensaje.
+    if (row.channel === 'tiktok') {
+      const acc = await tenant(req, (c) => tiktokAccount(c, row.account_id));
+      if (!('config' in acc)) return err(reply, 503, 'no_credentials', acc.error);
+      if (typeof a.externalMediaId !== 'string' || !row.external_message_id || !row.recipient || (mediaType !== 'image' && mediaType !== 'video')) {
+        return err(reply, 404, 'not_found', 'Archivo no encontrado');
+      }
+      try {
+        const file = await downloadTikTokMedia(
+          acc.config,
+          { conversationId: row.recipient, messageId: row.external_message_id, mediaId: a.externalMediaId, type: mediaType },
+          limits.maxBytes,
+        );
+        return sendFile(reply, file.data, file.mimeType, null, INLINE_TYPES.test(file.mimeType));
+      } catch (e) {
+        req.log.warn({ messageId: req.params.id, error: (e as Error).message }, 'No se pudo traer un archivo de TikTok');
+        return err(reply, 502, 'media_unavailable', 'TikTok ya no entrega este archivo o no se pudo descargar');
+      }
+    }
+    const g = deps.graph;
+    if (!g) return err(reply, 503, 'not_configured', 'El servidor no tiene configurado el acceso a Meta');
     let accessToken: string | undefined;
     if (row.channel === 'whatsapp') {
       try {
@@ -1915,15 +1994,23 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     return { ok: true };
   });
 
-  // ---------------------------------------------------------------- comentarios de Instagram
+  // ---------------------------------------------------------------- comentarios (Instagram, Facebook, TikTok)
 
-  app.get('/api/v1/comments', async (req) => {
+  /** Plazo para contestar por privado: Meta 7 días; TikTok 48 h. */
+  const replyWindowMs = (channel: string) => (channel === 'tiktok' ? 48 * 60 * 60 * 1000 : COMMENT_REPLY_WINDOW_MS);
+  const commentChannel = z.enum(['instagram', 'messenger', 'tiktok']).optional();
+
+  app.get<{ Querystring: { channel?: string } }>('/api/v1/comments', async (req, reply) => {
     const u = user(req);
+    const ch = commentChannel.safeParse(req.query.channel || undefined);
+    if (!ch.success) return err(reply, 400, 'invalid_input', 'Canal inválido');
     return tenant(req, async (c) => {
       const items = (
         await c.query<{
           id: string;
+          channel: string;
           author_username: string | null;
+          author_name: string | null;
           text: string | null;
           media_type: string | null;
           commented_at: Date;
@@ -1934,32 +2021,58 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           conversation_id: string | null;
           replied_by_name: string | null;
           account_name: string | null;
+          public_reply_text: string | null;
+          public_replied_at: Date | null;
+          public_reply_error: string | null;
+          public_by_name: string | null;
+          hidden: boolean;
         }>(
-          `SELECT sc.id, sc.author_username, sc.text, sc.media_type, sc.commented_at, sc.status, sc.reply_text, sc.replied_at, sc.reply_error,
-                  sc.conversation_id, us.name AS replied_by_name, ca.display_name AS account_name
+          `SELECT sc.id, ca.channel, sc.author_username, sc.author_name, sc.text, sc.media_type, sc.commented_at, sc.status, sc.reply_text, sc.replied_at,
+                  sc.reply_error, sc.conversation_id, us.name AS replied_by_name, ca.display_name AS account_name,
+                  sc.public_reply_text, sc.public_replied_at, sc.public_reply_error, pu.name AS public_by_name, sc.hidden
              FROM social_comments sc
              JOIN channel_accounts ca ON ca.id = sc.channel_account_id
              LEFT JOIN users us ON us.id = sc.replied_by
+             LEFT JOIN users pu ON pu.id = sc.public_replied_by
+            WHERE $1::text IS NULL OR ca.channel::text = $1
             ORDER BY sc.commented_at DESC LIMIT 100`,
+          [ch.data ?? null],
         )
       ).rows;
-      const settings = (await c.query<{ auto_reply: boolean; reply_text: string }>('SELECT auto_reply, reply_text FROM comment_settings WHERE tenant_id = $1', [u.tenantId]))
-        .rows[0];
-      const now = Date.now();
+      const settings = (
+        await c.query<{ auto_reply: boolean; reply_text: string; public_reply: boolean; public_reply_text: string }>(
+          'SELECT auto_reply, reply_text, public_reply, public_reply_text FROM comment_settings WHERE tenant_id = $1',
+          [u.tenantId],
+        )
+      ).rows[0];
+      const nowMs = now().getTime();
       return {
         canManage: u.role !== 'agent',
-        settings: { autoReply: settings?.auto_reply ?? false, replyText: settings?.reply_text ?? COMMENT_REPLY_DEFAULT },
+        settings: {
+          autoReply: settings?.auto_reply ?? false,
+          replyText: settings?.reply_text ?? COMMENT_REPLY_DEFAULT,
+          publicReply: settings?.public_reply ?? false,
+          publicReplyText: settings?.public_reply_text ?? COMMENT_PUBLIC_REPLY_DEFAULT,
+        },
         items: items.map((r) => ({
           id: r.id,
+          channel: r.channel,
           author: r.author_username,
+          authorName: r.author_name,
           text: r.text,
           mediaType: r.media_type,
           at: r.commented_at.toISOString(),
           status: r.status,
-          // Meta deja contestar por privado una sola vez y dentro de 7 días.
-          canReply: r.status === 'new' || r.status === 'failed' ? now - r.commented_at.getTime() < COMMENT_REPLY_WINDOW_MS : false,
+          // Meta deja contestar por privado una sola vez y dentro de 7 días (TikTok, 48 h).
+          canReply: r.status === 'new' || r.status === 'failed' ? nowMs - r.commented_at.getTime() < replyWindowMs(r.channel) : false,
           reply: r.reply_text ? { text: r.reply_text, at: r.replied_at?.toISOString() ?? null, by: r.replied_by_name ?? 'Bot' } : null,
           error: r.reply_error,
+          // Respuesta pública debajo del comentario (Instagram y Facebook).
+          canReplyPublic: r.channel !== 'tiktok' && !r.public_reply_text && !r.hidden,
+          publicReply: r.public_reply_text ? { text: r.public_reply_text, at: r.public_replied_at?.toISOString() ?? null, by: r.public_by_name ?? 'Bot' } : null,
+          publicError: r.public_reply_error,
+          hidden: r.hidden,
+          canHide: r.channel !== 'tiktok',
           conversationId: r.conversation_id,
           account: r.account_name,
         })),
@@ -1970,22 +2083,45 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
   app.put('/api/v1/comments/settings', async (req, reply) => {
     const u = user(req);
     if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede cambiar esto');
+    const text = (label: string) => z.string().trim().min(1, `Escribe ${label}`).max(1000, `${label[0]!.toUpperCase()}${label.slice(1)} tiene como máximo 1000 caracteres`);
     const parsed = z
-      .object({ autoReply: z.boolean(), replyText: z.string().trim().min(1, 'Escribe el mensaje').max(1000, 'El mensaje tiene como máximo 1000 caracteres') })
+      .object({
+        autoReply: z.boolean(),
+        replyText: text('el mensaje'),
+        publicReply: z.boolean().default(false),
+        publicReplyText: text('la respuesta pública').default(COMMENT_PUBLIC_REPLY_DEFAULT),
+      })
       .strict()
       .safeParse(req.body);
     if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    const d = parsed.data;
     await tenant(req, (c) =>
       c.query(
-        `INSERT INTO comment_settings (tenant_id, auto_reply, reply_text, updated_by, updated_at) VALUES ($1, $2, $3, $4, now())
-         ON CONFLICT (tenant_id) DO UPDATE SET auto_reply = EXCLUDED.auto_reply, reply_text = EXCLUDED.reply_text, updated_by = EXCLUDED.updated_by, updated_at = now()`,
-        [u.tenantId, parsed.data.autoReply, parsed.data.replyText, u.userId],
+        `INSERT INTO comment_settings (tenant_id, auto_reply, reply_text, public_reply, public_reply_text, updated_by, updated_at) VALUES ($1, $2, $3, $4, $5, $6, now())
+         ON CONFLICT (tenant_id) DO UPDATE SET auto_reply = EXCLUDED.auto_reply, reply_text = EXCLUDED.reply_text, public_reply = EXCLUDED.public_reply,
+           public_reply_text = EXCLUDED.public_reply_text, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+        [u.tenantId, d.autoReply, d.replyText, d.publicReply, d.publicReplyText, u.userId],
       ),
     );
     return { ok: true };
   });
 
-  /** Un asesor contesta un comentario por privado (una sola vez, dentro de 7 días). */
+  /** Cuenta (y su acceso) de un comentario: Messenger e Instagram por Meta; TikTok por su API. */
+  type MetaAcc = { channel: 'messenger' | 'instagram'; token: string; pageId: string; graph: ReturnType<typeof metaGraph> };
+  async function commentAccount(
+    c: PoolClient,
+    channelAccountId: string,
+  ): Promise<{ error: string } | ({ kind: 'tiktok' } & TikTokAcc) | ({ kind: 'meta' } & MetaAcc)> {
+    const ch = (await c.query<{ channel: Channel }>('SELECT channel FROM channel_accounts WHERE id = $1', [channelAccountId])).rows[0]?.channel;
+    if (ch === 'tiktok') {
+      const t = await tiktokAccount(c, channelAccountId);
+      return 'config' in t ? { kind: 'tiktok', config: t.config } : { error: t.error };
+    }
+    const m = await metaAccount(c, channelAccountId);
+    return m.error !== undefined ? { error: m.error } : { kind: 'meta', channel: m.channel, token: m.token, pageId: m.pageId, graph: m.graph };
+  }
+
+  /** Un asesor contesta un comentario por privado (una sola vez, dentro del plazo). */
   app.post<{ Params: { id: string } }>('/api/v1/comments/:id/reply', async (req, reply) => {
     const u = user(req);
     if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Comentario no encontrado');
@@ -1994,32 +2130,123 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     const result = await tenant(req, async (c) => {
       // Se toma el comentario para que dos asesores no le escriban a la vez.
       const claimed = (
-        await c.query<{ id: string; channel_account_id: string; external_comment_id: string; commented_at: Date }>(
-          `UPDATE social_comments SET status = 'replied', reply_text = $2, replied_by = $3, replied_at = now(), reply_error = NULL
-            WHERE id = $1 AND status IN ('new', 'failed') AND commented_at > now() - interval '7 days'
-            RETURNING id, channel_account_id, external_comment_id, commented_at`,
+        await c.query<{ id: string; channel_account_id: string; external_comment_id: string }>(
+          `UPDATE social_comments sc SET status = 'replied', reply_text = $2, replied_by = $3, replied_at = now(), reply_error = NULL
+             FROM channel_accounts ca
+            WHERE sc.id = $1 AND ca.id = sc.channel_account_id AND sc.status IN ('new', 'failed')
+              AND sc.commented_at > now() - CASE WHEN ca.channel = 'tiktok' THEN interval '48 hours' ELSE interval '7 days' END
+            RETURNING sc.id, sc.channel_account_id, sc.external_comment_id`,
+          [req.params.id, parsed.data.text, u.userId],
+        )
+      ).rows[0];
+      if (!claimed) return { error: 'gone' as const };
+      const acc = await commentAccount(c, claimed.channel_account_id);
+      if (!('kind' in acc)) {
+        await c.query(`UPDATE social_comments SET status = 'failed', reply_error = $2 WHERE id = $1`, [claimed.id, acc.error]);
+        return { error: 'unavailable' as const, message: acc.error };
+      }
+      return { claimed, acc };
+    });
+    if ('error' in result) {
+      return result.error === 'gone'
+        ? err(reply, 409, 'already_replied', 'Ese comentario ya se contestó por privado o ya pasó el plazo para hacerlo')
+        : err(reply, 409, 'unavailable', result.message ?? 'No disponible');
+    }
+    const { acc, claimed } = result;
+    try {
+      let sent: { recipientId: string | null; messageId: string | null };
+      if (acc.kind === 'tiktok') {
+        const r = await sendTikTokCommentReply(acc.config, claimed.external_comment_id, parsed.data.text);
+        if (!r.ok) throw new Error(r.message);
+        sent = { recipientId: null, messageId: r.externalMessageId };
+      } else {
+        sent = await sendPrivateReply(acc.graph, acc.token, acc.pageId, claimed.external_comment_id, parsed.data.text);
+      }
+      const channel = acc.kind === 'tiktok' ? 'tiktok' : acc.channel;
+      await tenant(req, (c) => recordCommentReply(c, u.tenantId, claimed.id, claimed.channel_account_id, sent, parsed.data.text, u.userId, channel));
+    } catch (e) {
+      await tenant(req, (c) => c.query(`UPDATE social_comments SET status = 'failed', reply_error = $2 WHERE id = $1`, [claimed.id, (e as Error).message.slice(0, 500)]));
+      const net = acc.kind === 'tiktok' ? 'TikTok' : acc.channel === 'instagram' ? 'Instagram' : 'Facebook';
+      return err(reply, 502, 'platform_error', `${net} no aceptó el mensaje: ${(e as Error).message}`);
+    }
+    await deps.publish(u.tenantId, { type: 'channel.updated' });
+    return { ok: true };
+  });
+
+  /** Respuesta pública debajo del comentario (Instagram y Facebook). */
+  app.post<{ Params: { id: string } }>('/api/v1/comments/:id/public-reply', async (req, reply) => {
+    const u = user(req);
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Comentario no encontrado');
+    const parsed = z.object({ text: z.string().trim().min(1, 'Escribe la respuesta').max(1000, 'La respuesta tiene como máximo 1000 caracteres') }).safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    const result = await tenant(req, async (c) => {
+      const claimed = (
+        await c.query<{ id: string; channel_account_id: string; external_comment_id: string }>(
+          `UPDATE social_comments SET public_reply_text = $2, public_replied_by = $3, public_replied_at = now(), public_reply_error = NULL
+            WHERE id = $1 AND public_reply_text IS NULL AND NOT hidden
+            RETURNING id, channel_account_id, external_comment_id`,
           [req.params.id, parsed.data.text, u.userId],
         )
       ).rows[0];
       if (!claimed) return { error: 'gone' as const };
       const acc = await metaAccount(c, claimed.channel_account_id);
-      if ('error' in acc) return { error: 'unavailable' as const, message: acc.error };
+      if (acc.error !== undefined) {
+        await c.query(`UPDATE social_comments SET public_reply_text = NULL, public_reply_error = $2 WHERE id = $1`, [claimed.id, acc.error]);
+        return { error: 'unavailable' as const, message: acc.error };
+      }
       return { claimed, acc };
     });
     if ('error' in result) {
       return result.error === 'gone'
-        ? err(reply, 409, 'already_replied', 'Ese comentario ya se contestó por privado o pasaron más de 7 días')
+        ? err(reply, 409, 'already_replied', 'Ese comentario ya tiene respuesta pública o está oculto')
         : err(reply, 409, 'unavailable', result.message ?? 'No disponible');
     }
     try {
-      const sent = await sendInstagramPrivateReply(result.acc.graph, result.acc.token, result.acc.pageId, result.claimed.external_comment_id, parsed.data.text);
-      await tenant(req, (c) => recordCommentReply(c, u.tenantId, result.claimed.id, result.claimed.channel_account_id, sent, parsed.data.text, u.userId));
+      const id = await replyToCommentPublicly(result.acc.graph, result.acc.token, result.acc.channel, result.claimed.external_comment_id, parsed.data.text);
+      await tenant(req, (c) => c.query('UPDATE social_comments SET public_reply_id = $2 WHERE id = $1', [result.claimed.id, id]));
     } catch (e) {
       await tenant(req, (c) =>
-        c.query(`UPDATE social_comments SET status = 'failed', reply_error = $2 WHERE id = $1`, [result.claimed.id, (e as Error).message.slice(0, 500)]),
+        c.query(`UPDATE social_comments SET public_reply_text = NULL, public_replied_by = NULL, public_replied_at = NULL, public_reply_error = $2 WHERE id = $1`, [
+          result.claimed.id,
+          (e as Error).message.slice(0, 500),
+        ]),
       );
-      return err(reply, 502, 'meta_error', `Instagram no aceptó el mensaje: ${(e as Error).message}`);
+      return err(reply, 502, 'platform_error', `${result.acc.channel === 'instagram' ? 'Instagram' : 'Facebook'} no aceptó la respuesta: ${(e as Error).message}`);
     }
+    await deps.publish(u.tenantId, { type: 'channel.updated' });
+    return { ok: true };
+  });
+
+  /** Oculta o vuelve a mostrar un comentario (spam, insultos). Solo dueño o administrador. */
+  app.post<{ Params: { id: string } }>('/api/v1/comments/:id/hide', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede ocultar comentarios');
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Comentario no encontrado');
+    const parsed = z.object({ hidden: z.boolean() }).strict().safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', 'Datos inválidos');
+    const found = await tenant(req, async (c) => {
+      const row = (
+        await c.query<{ id: string; channel_account_id: string; external_comment_id: string }>(
+          'SELECT id, channel_account_id, external_comment_id FROM social_comments WHERE id = $1',
+          [req.params.id],
+        )
+      ).rows[0];
+      if (!row) return null;
+      return { row, acc: await metaAccount(c, row.channel_account_id) };
+    });
+    if (!found) return err(reply, 404, 'not_found', 'Comentario no encontrado');
+    if (found.acc.error !== undefined) return err(reply, 409, 'unavailable', found.acc.error);
+    try {
+      await hideComment(found.acc.graph, found.acc.token, found.acc.channel, found.row.external_comment_id, parsed.data.hidden);
+    } catch (e) {
+      return err(reply, 502, 'platform_error', `No se pudo ${parsed.data.hidden ? 'ocultar' : 'mostrar'} el comentario: ${(e as Error).message}`);
+    }
+    await tenant(req, (c) =>
+      c.query(`UPDATE social_comments SET hidden = $2, status = CASE WHEN $2 AND status = 'new' THEN 'ignored' ELSE status END WHERE id = $1`, [
+        found.row.id,
+        parsed.data.hidden,
+      ]),
+    );
     await deps.publish(u.tenantId, { type: 'channel.updated' });
     return { ok: true };
   });
@@ -2029,6 +2256,209 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     const { rowCount } = await tenant(req, (c) => c.query(`UPDATE social_comments SET status = 'ignored' WHERE id = $1 AND status IN ('new', 'failed')`, [req.params.id]));
     if (!rowCount) return err(reply, 409, 'already_replied', 'Ese comentario ya no está pendiente');
     return { ok: true };
+  });
+
+  // ---------------------------------------------------------------- bienvenida de Messenger
+
+  app.get<{ Params: { id: string } }>('/api/v1/channels/:id/welcome', async (req, reply) => {
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Cuenta no encontrada');
+    const acc = await tenant(req, (c) => metaAccount(c, req.params.id));
+    if (acc.error !== undefined) return err(reply, 409, 'unavailable', acc.error);
+    if (acc.channel !== 'messenger') return err(reply, 400, 'invalid_input', 'La bienvenida es solo de Messenger');
+    try {
+      return { ...(await getMessengerWelcome(acc.graph, acc.token)), limits: MESSENGER_WELCOME };
+    } catch (e) {
+      return err(reply, 502, 'platform_error', `Facebook no devolvió la bienvenida: ${(e as Error).message}`);
+    }
+  });
+
+  app.put<{ Params: { id: string } }>('/api/v1/channels/:id/welcome', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede cambiar esto');
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Cuenta no encontrada');
+    const parsed = z
+      .object({
+        getStarted: z.boolean(),
+        greeting: z.string().trim().max(MESSENGER_WELCOME.greetingMax, `El saludo tiene como máximo ${MESSENGER_WELCOME.greetingMax} caracteres`),
+        menu: z
+          .array(z.string().trim().min(1, 'Un botón del menú está vacío').max(MESSENGER_WELCOME.menuTitleMax, `Cada botón tiene como máximo ${MESSENGER_WELCOME.menuTitleMax} caracteres`))
+          .max(MESSENGER_WELCOME.menuMax, `El menú tiene como máximo ${MESSENGER_WELCOME.menuMax} botones`),
+      })
+      .strict()
+      .safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    if (new Set(parsed.data.menu.map((m) => m.toLocaleLowerCase('es'))).size !== parsed.data.menu.length) {
+      return err(reply, 400, 'invalid_input', 'Hay dos botones del menú iguales');
+    }
+    const acc = await tenant(req, (c) => metaAccount(c, req.params.id));
+    if (acc.error !== undefined) return err(reply, 409, 'unavailable', acc.error);
+    if (acc.channel !== 'messenger') return err(reply, 400, 'invalid_input', 'La bienvenida es solo de Messenger');
+    try {
+      await setMessengerWelcome(acc.graph, acc.token, parsed.data);
+    } catch (e) {
+      return err(reply, 502, 'platform_error', `Facebook no aceptó la bienvenida: ${(e as Error).message}`);
+    }
+    return { ok: true };
+  });
+
+  // ---------------------------------------------------------------- de dónde llegan los clientes
+
+  /**
+   * Resumen del origen de las conversaciones (anuncios, enlaces, publicaciones) en los últimos
+   * días, por canal. Sirve para saber qué anuncios y enlaces traen clientes.
+   */
+  app.get<{ Querystring: { channel?: string; days?: string } }>('/api/v1/referrals', async (req, reply) => {
+    const ch = z.enum(['whatsapp', 'instagram', 'messenger', 'tiktok']).optional().safeParse(req.query.channel || undefined);
+    const days = z.coerce.number().int().min(1).max(365).default(30).safeParse(req.query.days ?? undefined);
+    if (!ch.success || !days.success) return err(reply, 400, 'invalid_input', 'Datos inválidos');
+    return tenant(req, async (c) => {
+      const totals = (
+        await c.query<{ total: string; with_ref: string }>(
+          `SELECT count(*) AS total, count(c.referral) AS with_ref
+             FROM conversations c JOIN channel_accounts ca ON ca.id = c.channel_account_id
+            WHERE c.created_at > now() - make_interval(days => $1) AND ($2::text IS NULL OR ca.channel::text = $2)`,
+          [days.data, ch.data ?? null],
+        )
+      ).rows[0];
+      const groups = (
+        await c.query<{ source: string; label: string | null; ad_id: string | null; ref: string | null; n: string; last_at: Date }>(
+          `SELECT c.referral->>'source' AS source, coalesce(c.referral->>'adTitle', c.referral->>'ref') AS label,
+                  c.referral->>'adId' AS ad_id, c.referral->>'ref' AS ref, count(*) AS n, max(c.created_at) AS last_at
+             FROM conversations c JOIN channel_accounts ca ON ca.id = c.channel_account_id
+            WHERE c.referral IS NOT NULL AND c.created_at > now() - make_interval(days => $1) AND ($2::text IS NULL OR ca.channel::text = $2)
+            GROUP BY 1, 2, 3, 4 ORDER BY count(*) DESC, max(c.created_at) DESC LIMIT 20`,
+          [days.data, ch.data ?? null],
+        )
+      ).rows;
+      return {
+        days: days.data,
+        total: Number(totals?.total ?? 0),
+        withReferral: Number(totals?.with_ref ?? 0),
+        items: groups.map((g) => ({
+          source: g.source,
+          label: g.label,
+          adId: g.ad_id,
+          ref: g.ref,
+          count: Number(g.n),
+          lastAt: g.last_at.toISOString(),
+        })),
+      };
+    });
+  });
+
+  // ---------------------------------------------------------------- TikTok
+
+  type TikTokAcc = { config: TikTokSendConfig };
+  /** Token y cuenta de TikTok de este negocio. */
+  async function tiktokAccount(c: PoolClient, accountId: string): Promise<{ error: string } | TikTokAcc> {
+    const t = deps.tiktok;
+    if (!t) return { error: 'El servidor no tiene configurado el acceso a TikTok.' };
+    const row = (
+      await c.query<{ id: string; channel: Channel; external_account_id: string; credentials_enc: Buffer | null }>(
+        `SELECT id, channel, external_account_id, credentials_enc FROM channel_accounts WHERE id = $1 AND status = 'active'`,
+        [accountId],
+      )
+    ).rows[0];
+    if (!row || row.channel !== 'tiktok') return { error: 'Cuenta no encontrada' };
+    if (!row.credentials_enc) return { error: 'La cuenta no tiene credenciales: vuelve a conectarla.' };
+    try {
+      const creds = JSON.parse(decryptCredentials(row.credentials_enc, t.masterKey, row.id)) as { accessToken?: string };
+      if (!creds.accessToken) return { error: 'La cuenta no tiene credenciales: vuelve a conectarla.' };
+      return {
+        config: {
+          businessId: row.external_account_id,
+          accessToken: creds.accessToken,
+          ...(t.apiBaseUrl ? { apiBaseUrl: t.apiBaseUrl } : {}),
+          ...(t.fetch ? { fetch: t.fetch } : {}),
+        },
+      };
+    } catch {
+      return { error: 'No se pudieron leer las credenciales: vuelve a conectarla.' };
+    }
+  }
+
+  const TIKTOK_STATE_COOKIE = 'zenith_tiktok_state';
+
+  app.get('/api/v1/channels/tiktok/signup', async (req) => {
+    const t = deps.tiktok;
+    const canConnect = user(req).role !== 'agent';
+    if (!t || !canConnect) return { enabled: false, canConnect };
+    return { enabled: Boolean(t.simulated || (t.authUrl && t.redirectUri)), canConnect, simulated: Boolean(t.simulated) };
+  });
+
+  /**
+   * Empieza la autorización: guarda un `state` en una cookie y devuelve la url de TikTok. TikTok
+   * vuelve al panel (/tiktok/conectar?code=…&state=…) y el panel lo manda a /connect.
+   */
+  app.post('/api/v1/channels/tiktok/start', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede conectar cuentas');
+    const t = deps.tiktok;
+    if (!t) return err(reply, 503, 'not_configured', 'La conexión con TikTok no está configurada en el servidor');
+    const state = randomUUID();
+    reply.setCookie(TIKTOK_STATE_COOKIE, state, { path: '/api/v1/channels/tiktok', httpOnly: true, sameSite: 'strict', secure: deps.secureCookies, maxAge: 15 * 60 });
+    if (t.simulated) return { simulated: true, state };
+    if (!t.authUrl || !t.redirectUri) return err(reply, 503, 'not_configured', 'Falta la url de autorización de TikTok en el servidor');
+    return { url: buildTikTokAuthUrl(t.authUrl, state) };
+  });
+
+  app.post('/api/v1/channels/tiktok/connect', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede conectar cuentas');
+    const t = deps.tiktok;
+    if (!t) return err(reply, 503, 'not_configured', 'La conexión con TikTok no está configurada en el servidor');
+    const parsed = z.object({ code: z.string().trim().min(1).max(1000), state: z.string().uuid() }).strict().safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', 'Falta la autorización de TikTok');
+    const expected = req.cookies[TIKTOK_STATE_COOKIE];
+    reply.clearCookie(TIKTOK_STATE_COOKIE, { path: '/api/v1/channels/tiktok' });
+    if (!expected || expected !== parsed.data.state) return err(reply, 400, 'invalid_state', 'La autorización venció o no es de esta sesión: vuelve a empezar');
+    let tokens;
+    try {
+      tokens = await exchangeTikTokCode(
+        { appId: t.appId, appSecret: t.appSecret, ...(t.apiBaseUrl ? { apiBaseUrl: t.apiBaseUrl } : {}), ...(t.fetch ? { fetch: t.fetch } : {}) },
+        parsed.data.code,
+        t.redirectUri ?? '',
+      );
+    } catch (e) {
+      req.log.warn({ message: (e as Error).message }, 'TikTok no aceptó la autorización');
+      return err(reply, 502, 'tiktok_auth', 'TikTok no aceptó la autorización: vuelve a intentarlo aceptando todos los permisos.');
+    }
+    const missing = TIKTOK_REQUIRED_SCOPES.filter((s) => tokens.scope.length && !tokens.scope.includes(s));
+    let accountId: string;
+    try {
+      accountId = await tenant(req, async (c) => {
+        const row = await c.query<{ id: string }>(
+          `INSERT INTO channel_accounts (tenant_id, channel, external_account_id, display_name)
+           VALUES ($1, 'tiktok', $2, 'Cuenta de TikTok')
+           ON CONFLICT (channel, external_account_id) DO UPDATE SET connected_at = now()
+           RETURNING id`,
+          [u.tenantId, tokens.businessId],
+        );
+        const id = row.rows[0]!.id;
+        const enc = encryptCredentials(
+          JSON.stringify({ accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, accessExpiresAt: tokens.accessExpiresAt, refreshExpiresAt: tokens.refreshExpiresAt }),
+          t.masterKey,
+          id,
+        );
+        await c.query(
+          `UPDATE channel_accounts SET credentials_enc = $2, credentials_key_id = $3, disconnected_at = NULL, disconnect_reason = NULL,
+                  token_expires_at = $4, credentials_invalid_at = NULL, credentials_error = NULL,
+                  credentials_checked_at = now(), credentials_alerted_at = NULL, credentials_alert_state = NULL
+            WHERE id = $1`,
+          [id, enc, t.masterKeyId ?? null, tokens.accessExpiresAt],
+        );
+        return id;
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === '42501') return err(reply, 409, 'taken', 'Esa cuenta de TikTok ya está conectada en otro negocio');
+      throw e;
+    }
+    await deps.publish(u.tenantId, { type: 'channel.updated' });
+    return {
+      ok: true,
+      id: accountId,
+      warnings: missing.length ? ['No se aceptaron todos los permisos de mensajes: el bot puede no recibir o no poder enviar. Vuelve a conectar aceptándolos todos.'] : [],
+    };
   });
 
   // ---------------------------------------------------------------- etiquetas de contactos

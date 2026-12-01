@@ -1,6 +1,7 @@
 import { catalogSendLimit, decryptCredentials, outboundIdempotencyKey, type BrainJobData, type Channel } from '@zenith/core';
 import { markWhatsAppRead } from '@zenith/channel-whatsapp';
 import { getMetaProfile, sendMetaSenderAction } from '@zenith/channel-meta';
+import { sendTikTokSenderAction } from '@zenith/channel-tiktok';
 import { withTenant, type Pool, type PoolClient } from '@zenith/db';
 import {
   buildSystemPrompt,
@@ -47,8 +48,21 @@ export interface BrainJobDeps {
   media?: CustomerMediaDeps;
   /** Para transcribir las notas de voz (necesita `media`). Sin esto, el bot pide que escriban. */
   voice?: VoiceDeps;
+  /**
+   * Messenger e Instagram: varias fotos van como carrusel (tarjetas con botones). Solo si el
+   * gateway sirve las fotos por url pública (PUBLIC_BASE_URL y MEDIA_URL_SECRET).
+   */
+  carousel?: boolean;
   now?: () => Date;
 }
+
+/** Botones de cada tarjeta del carrusel: lo que ve el cliente y lo que le llega al bot. */
+const carouselButtons = (name: string) => [
+  { title: 'Me interesa', text: `Me interesa: ${name}` },
+  { title: 'Ver parecidos', text: `Muéstrame otros parecidos a ${name}` },
+];
+/** TikTok cuenta los mensajes (10 por cada mensaje del cliente): menos fotos por respuesta. */
+const TIKTOK_PHOTOS_PER_REPLY = 3;
 
 export type BrainJobOutcome =
   | {
@@ -83,7 +97,7 @@ interface Snapshot {
   externalAccountId: string;
   triggerExternalId: string | null;
   contactId: string;
-  history: (HistoryMessage & { external_media_id: string | null; media_url: string | null; mime_type: string | null })[];
+  history: (HistoryMessage & { external_media_id: string | null; media_url: string | null; mime_type: string | null; external_message_id: string | null })[];
 }
 
 const REPLY_STEP = 'reply';
@@ -142,8 +156,8 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
     ]);
     const history = await client.query<Snapshot['history'][number]>(
       `SELECT id, direction, author, type, body, external_media_id, media_url, mime_type, file_name AS "fileName", catalog_title AS "catalogTitle",
-              reply_to AS "replyTo", customer_reaction AS "customerReaction", story_kind AS "story" FROM (
-         SELECT m.id, m.direction, m.author, m.type, m.body, m.seq, m.customer_reaction,
+              reply_to AS "replyTo", customer_reaction AS "customerReaction", story_kind AS "story", external_message_id FROM (
+         SELECT m.id, m.direction, m.author, m.type, m.body, m.seq, m.customer_reaction, m.external_message_id,
                 (SELECT a->'story'->>'kind' FROM jsonb_array_elements(m.attachments) a WHERE a ? 'story' LIMIT 1) AS story_kind,
                 nullif(m.attachments->0->>'externalMediaId', '') AS external_media_id, m.attachments->0->>'url' AS media_url,
                 m.attachments->0->>'mimeType' AS mime_type, m.attachments->0->>'filename' AS file_name,
@@ -256,10 +270,17 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
       externalMediaId: (m as Snapshot['history'][number]).external_media_id,
       mediaUrl: (m as Snapshot['history'][number]).media_url,
       mimeType: (m as Snapshot['history'][number]).mime_type,
+      externalMessageId: (m as Snapshot['history'][number]).external_message_id,
     })) as PendingImage[];
     images = await loadCustomerImages(
       deps.media,
-      { channel: snapshot.channel, channelAccountId: snapshot.channelAccountId, credentialsEnc: snapshot.credentialsEnc },
+      {
+        channel: snapshot.channel,
+        channelAccountId: snapshot.channelAccountId,
+        credentialsEnc: snapshot.credentialsEnc,
+        externalAccountId: snapshot.externalAccountId,
+        recipient: snapshot.recipient,
+      },
       pending,
     );
   }
@@ -392,7 +413,39 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
         pauses.push(0);
       }
     }
-    for (const photo of brain.photos) {
+    const isMeta = snapshot.channel === 'messenger' || snapshot.channel === 'instagram';
+    const photos = snapshot.channel === 'tiktok' ? brain.photos.slice(0, TIKTOK_PHOTOS_PER_REPLY) : brain.photos;
+    if (deps.carousel && isMeta && photos.length >= 2) {
+      // Messenger e Instagram: las fotos van juntas en un carrusel, cada una con sus botones.
+      const cards = (
+        await client.query<{ product_id: string; image_id: string; format: string | null; category_name: string | null }>(
+          `SELECT p.id AS product_id, p.format, p.category_name,
+                  (SELECT pi.id FROM product_images pi WHERE pi.product_id = p.id ORDER BY pi.position LIMIT 1) AS image_id
+             FROM products p WHERE p.id = ANY($1::uuid[])`,
+          [photos.map((p) => p.productId)],
+        )
+      ).rows;
+      const items = photos.flatMap((photo) => {
+        const card = cards.find((c) => c.product_id === photo.productId);
+        if (!card?.image_id) return [];
+        const subtitle = [card.format, card.category_name].filter(Boolean).join(' · ');
+        return [{ productImageId: card.image_id, title: photo.name, ...(subtitle ? { subtitle } : {}), buttons: carouselButtons(photo.name) }];
+      });
+      if (items.length) {
+        const id = await queue(
+          'image',
+          items.map((i) => i.title).join(' · '),
+          { kind: 'carousel', items, to: snapshot.recipient, author: 'bot' },
+          outboundIdempotencyKey(job.conversationId, job.triggerMessageId, 'carousel'),
+          items.map((i) => ({ productImageId: i.productImageId, title: i.title, carousel: true })),
+        );
+        if (id) {
+          ordered.push(id);
+          pauses.push(0);
+        }
+      }
+    }
+    for (const photo of deps.carousel && isMeta && photos.length >= 2 ? [] : photos) {
       const image = await client.query<{ id: string }>(
         'SELECT id FROM product_images WHERE product_id = $1 ORDER BY position LIMIT 1',
         [photo.productId],
@@ -402,7 +455,8 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
       const id = await queue(
         'image',
         photo.name,
-        { kind: 'image', productImageId: imageId, caption: photo.name, to: snapshot.recipient, author: 'bot' },
+        // TikTok cuenta los mensajes: la foto va sin pie (el nombre ya está en el texto).
+        { kind: 'image', productImageId: imageId, ...(snapshot.channel === 'tiktok' ? {} : { caption: photo.name }), to: snapshot.recipient, author: 'bot' },
         outboundIdempotencyKey(job.conversationId, job.triggerMessageId, `photo:${photo.productId}`),
         [{ productImageId: imageId }],
       );
@@ -436,8 +490,10 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
       .split('\n')
       .filter((line) => !line.trim().startsWith(PHOTO_SENT_PREFIX) && !line.trim().startsWith(CATALOG_SENT_PREFIX))
       .join('\n');
-    const bubbles = splitBubbles(cleaned).filter((b) => !photoNames.has(b.replace(/[*_]/g, '').trim().toLocaleLowerCase('es')));
+    let bubbles = splitBubbles(cleaned).filter((b) => !photoNames.has(b.replace(/[*_]/g, '').trim().toLocaleLowerCase('es')));
     if (!bubbles.length) bubbles.push(brain.reply);
+    // TikTok cuenta cada mensaje: la respuesta va en uno solo.
+    if (snapshot.channel === 'tiktok' && bubbles.length > 1) bubbles = [bubbles.join('\n\n')];
     let textId: string | null = null;
     for (const [i, bubble] of bubbles.entries()) {
       // Las opciones para tocar van con el último mensaje (el que termina con la pregunta).
@@ -533,6 +589,16 @@ async function markReadAndTyping(media: CustomerMediaDeps, snapshot: Snapshot): 
       const config = { ...graphOf(media), pageId, accessToken: creds.accessToken, channel: snapshot.channel as 'messenger' | 'instagram' };
       await sendMetaSenderAction(config, snapshot.recipient, 'mark_seen');
       await sendMetaSenderAction(config, snapshot.recipient, 'typing_on');
+    } else if (snapshot.channel === 'tiktok') {
+      const config = {
+        businessId: snapshot.externalAccountId,
+        accessToken: creds.accessToken,
+        timeoutMs: 5_000,
+        ...(media.tiktokApiBaseUrl ? { apiBaseUrl: media.tiktokApiBaseUrl } : {}),
+        ...(media.fetch ? { fetch: media.fetch } : {}),
+      };
+      await sendTikTokSenderAction(config, snapshot.recipient, 'MARK_READ');
+      await sendTikTokSenderAction(config, snapshot.recipient, 'TYPING');
     }
   } catch (err) {
     media.log?.('no se pudo marcar como leído', { error: (err as Error).message });

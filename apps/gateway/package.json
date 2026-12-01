@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@zenith/channel-meta": "*",
+    "@zenith/channel-tiktok": "*",
     "@zenith/channel-whatsapp": "*",
     "@zenith/core": "*",
     "@zenith/db": "*",

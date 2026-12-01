@@ -4,6 +4,9 @@ import { api, type ChannelStatus, type TemplateStatus } from './api';
 
 /** Quién arregla lo que no puede resolver un asesor desde el panel. */
 const ADMIN = 'quien administra la cuenta de WhatsApp del negocio';
+const NETWORK: Record<string, string> = { whatsapp: 'WhatsApp', messenger: 'Facebook', instagram: 'Instagram', tiktok: 'TikTok' };
+const net = (c: ChannelStatus) => NETWORK[c.channel] ?? c.channel;
+const adminOf = (c: ChannelStatus) => `quien administra la cuenta de ${net(c)} del negocio`;
 
 /**
  * Un aviso escrito para cualquier persona del equipo, sin términos técnicos: qué pasó, qué
@@ -61,8 +64,9 @@ export function ChannelAlerts({ tick }: { tick: number }) {
   const importing = items.filter((c) => c.history?.status === 'importing');
   const noAccess = items.filter((c) => !c.disconnected && c.token?.invalid);
   const WEEK = 7 * 24 * 3_600_000;
+  // TikTok renueva su acceso solo cada día: su vencimiento no es un aviso.
   const expiring = items.filter(
-    (c) => !c.token?.invalid && c.token?.expiresAt && new Date(c.token.expiresAt).getTime() - Date.now() < WEEK,
+    (c) => c.channel !== 'tiktok' && !c.token?.invalid && c.token?.expiresAt && new Date(c.token.expiresAt).getTime() - Date.now() < WEEK,
   );
   const lowQuality = items.filter((c) => !c.disconnected && (c.quality?.rating === 'YELLOW' || c.quality?.rating === 'RED'));
   const badTemplates = templates.filter((t) => t.problem);
@@ -85,7 +89,7 @@ export function ChannelAlerts({ tick }: { tick: number }) {
           key={c.id}
           tone="urgent"
           title={`El bot perdió el permiso para enviar mensajes en ${c.name}.`}
-          todo={`avisen a ${ADMIN} para que vuelva a conectar la cuenta en la sección WhatsApp de este panel.`}
+          todo={`avisen a ${adminOf(c)} para que vuelva a conectar la cuenta en la sección ${net(c)} de este panel.`}
         >
           Los clientes pueden seguir escribiendo, pero ni el bot ni el panel pueden contestarles hasta que se vuelva a conectar.
         </Alert>
@@ -95,7 +99,7 @@ export function ChannelAlerts({ tick }: { tick: number }) {
           key={c.id}
           tone="warn"
           title={`El permiso del bot en ${c.name} vence el ${new Date(c.token.expiresAt!).toLocaleDateString('es-VE', { day: 'numeric', month: 'long' })}.`}
-          todo={`pidan a ${ADMIN} que vuelva a conectar la cuenta antes de esa fecha, para que el bot no deje de contestar.`}
+          todo={`pidan a ${adminOf(c)} que vuelva a conectar la cuenta antes de esa fecha, para que el bot no deje de contestar.`}
         />
       ))}
       {lowQuality.map((c) =>

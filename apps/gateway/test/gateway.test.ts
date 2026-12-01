@@ -162,3 +162,76 @@ describe('Messenger e Instagram', () => {
     expect(saveEvent).not.toHaveBeenCalled();
   });
 });
+
+describe('POST /webhooks/tiktok', () => {
+  const TT_SECRET = 'tiktok-secreto-de-prueba';
+  const body = (event = 'im_receive_msg') =>
+    JSON.stringify({
+      client_key: 'app',
+      event,
+      create_time: Math.floor(Date.now() / 1000),
+      user_openid: 'biz-1',
+      content: JSON.stringify({
+        from: 'laura',
+        to: 'tienda',
+        unique_identifier: 'u-1',
+        from_user: { id: 'u-1', role: 'personal_account' },
+        to_user: { id: 'biz-1', role: 'business_account' },
+        conversation_id: 'conv-1',
+        message_id: 'msg-1',
+        timestamp: Date.now(),
+        type: 'text',
+        text: { body: 'Hola' },
+      }),
+    });
+  const send = (app: ReturnType<typeof setup>['app'], raw: string, signature: string | undefined) =>
+    app.inject({ method: 'POST', url: '/webhooks/tiktok', headers: { 'content-type': 'application/json', ...(signature ? { 'tiktok-signature': signature } : {}) }, payload: raw });
+
+  it('guarda y encola el mensaje con la firma de TikTok', async () => {
+    const { signTikTokBody } = await import('@zenith/channel-tiktok');
+    const { app, enqueue } = setup({ tiktokAppSecret: TT_SECRET });
+    const raw = body();
+    const res = await send(app, raw, signTikTokBody(raw, TT_SECRET));
+    expect(res.statusCode).toBe(200);
+    expect(enqueue).toHaveBeenCalledWith('id-msg:msg-1');
+  });
+
+  it('rechaza una firma inválida, vieja o sin secreto configurado', async () => {
+    const { signTikTokBody } = await import('@zenith/channel-tiktok');
+    const raw = body();
+    expect((await send(setup({ tiktokAppSecret: TT_SECRET }).app, raw, signTikTokBody(raw, 'otro'))).statusCode).toBe(401);
+    expect((await send(setup({ tiktokAppSecret: TT_SECRET }).app, raw, signTikTokBody(raw, TT_SECRET, Math.floor(Date.now() / 1000) - 3600))).statusCode).toBe(401);
+    expect((await send(setup({ tiktokAppSecret: TT_SECRET }).app, raw, undefined)).statusCode).toBe(401);
+    expect((await send(setup().app, raw, signTikTokBody(raw, TT_SECRET))).statusCode).toBe(401);
+  });
+
+  it('un cuerpo con la firma correcta pero sin forma de webhook es 400', async () => {
+    const { signTikTokBody } = await import('@zenith/channel-tiktok');
+    const raw = JSON.stringify({ hola: 1 });
+    expect((await send(setup({ tiktokAppSecret: TT_SECRET }).app, raw, signTikTokBody(raw, TT_SECRET))).statusCode).toBe(400);
+  });
+});
+
+describe('GET /media/p (fotos del carrusel)', () => {
+  const MEDIA_SECRET = 'secreto-de-fotos-de-prueba-0123456789';
+  const tenant = '11111111-1111-4111-8111-111111111111';
+  const image = '22222222-2222-4222-8222-222222222222';
+
+  it('sirve la foto con la url firmada y rechaza una firma cambiada o vencida', async () => {
+    const { productImageUrl } = await import('@zenith/core');
+    const loadProductImage = vi.fn(async () => ({ data: Buffer.from('jpeg'), mimeType: 'image/jpeg' }));
+    const { app } = setup({ mediaUrlSecret: MEDIA_SECRET, loadProductImage });
+    const url = new URL(productImageUrl('https://bot.test', MEDIA_SECRET, tenant, image));
+    const ok = await app.inject({ method: 'GET', url: url.pathname });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.headers['content-type']).toBe('image/jpeg');
+    expect(loadProductImage).toHaveBeenCalledWith(tenant, image);
+
+    const otherImage = url.pathname.replace(image, '33333333-3333-4333-8333-333333333333');
+    expect((await app.inject({ method: 'GET', url: otherImage })).statusCode).toBe(404);
+    const expired = new URL(productImageUrl('https://bot.test', MEDIA_SECRET, tenant, image, Math.floor(Date.now() / 1000) - 60 * 86_400));
+    expect((await app.inject({ method: 'GET', url: expired.pathname })).statusCode).toBe(404);
+    // Sin secreto configurado, la ruta no entrega nada.
+    expect((await setup({ loadProductImage }).app.inject({ method: 'GET', url: url.pathname })).statusCode).toBe(404);
+  });
+});

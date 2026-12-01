@@ -7,3 +7,4 @@ export * from './passwords.js';
 export * from './connection.js';
 export * from './catalogs.js';
 export * from './whatsapp-health.js';
+export * from './media-url.js';

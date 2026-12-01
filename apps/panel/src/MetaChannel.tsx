@@ -1,8 +1,9 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useState } from 'react';
-import { Bot, CircleCheck, MessageCircle, MessageCircleQuestionMark, Plus, X } from 'lucide-react';
+import { Bot, CircleCheck, Eye, EyeOff, Hand, MessageCircle, MessageCircleQuestionMark, Plus, X } from 'lucide-react';
 import { api, ApiError, type ChannelStatus, type CommentsResponse, type MetaPage, type PagesSignupConfig, type SocialComment } from './api';
 import { EmptyState } from './EmptyState';
+import { ReferralCard } from './Referrals';
 import { runPagesLogin } from './signup';
 import { playSound } from './sounds';
 import { ago } from './time';
@@ -85,7 +86,8 @@ export function MetaChannel({ which, tick, onOpenConversation }: { which: Which;
             </div>
           )}
           {accounts?.map((a) => <AccountCard key={a.id} a={a} which={which} canManage={canManage} />)}
-          {which === 'instagram' && connected && <Comments tick={tick} onOpenConversation={onOpenConversation} />}
+          {connected && <Comments tick={tick} channel={L.channel} onOpenConversation={onOpenConversation} />}
+          {connected && <ReferralCard channel={L.channel} tick={tick} />}
         </div>
 
         <aside className="meta-side">
@@ -115,7 +117,165 @@ function AccountCard({ a, which, canManage }: { a: ChannelStatus; which: Which; 
         </p>
       )}
       <IceBreakers accountId={a.id} accountName={a.name} which={which} canManage={canManage} />
+      {which === 'facebook' && <MessengerWelcomeEditor accountId={a.id} accountName={a.name} canManage={canManage} />}
     </article>
+  );
+}
+
+/**
+ * Pantalla de bienvenida de Messenger: el saludo que ve quien abre el chat por primera vez, el
+ * botón "Empezar" y el menú fijo (botones que al tocarlos le mandan ese texto al bot).
+ */
+function MessengerWelcomeEditor({ accountId, accountName, canManage }: { accountId: string; accountName: string; canManage: boolean }) {
+  const [form, setForm] = useState<{ getStarted: boolean; greeting: string; menu: string[] } | null>(null);
+  const [saved, setSaved] = useState('');
+  const [limits, setLimits] = useState({ greetingMax: 160, menuMax: 5, menuTitleMax: 30 });
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    api
+      .welcome(accountId)
+      .then((w) => {
+        const f = { getStarted: w.getStarted, greeting: w.greeting, menu: w.menu };
+        setForm(f);
+        setSaved(JSON.stringify(f));
+        if (w.limits) setLimits(w.limits);
+      })
+      .catch((e) => {
+        setForm({ getStarted: false, greeting: '', menu: [] });
+        setNotice({ ok: false, text: e instanceof ApiError ? e.message : 'No se pudo leer la bienvenida.' });
+      });
+  }, [accountId]);
+
+  if (!form) return <p className="muted small">Cargando la bienvenida…</p>;
+  const clean = { getStarted: form.getStarted || form.menu.some((m) => m.trim()), greeting: form.greeting.trim(), menu: form.menu.map((m) => m.trim()).filter(Boolean) };
+  const changed = JSON.stringify(clean) !== saved;
+  const save = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await api.setWelcome(accountId, clean);
+      setForm(clean);
+      setSaved(JSON.stringify(clean));
+      setNotice({ ok: true, text: 'Bienvenida guardada. Ya la ven quienes abren el chat por primera vez.' });
+      playSound('saved');
+    } catch (e) {
+      setNotice({ ok: false, text: e instanceof ApiError ? e.message : 'No se pudo guardar.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const firstName = 'Ana';
+
+  return (
+    <div className="ice">
+      <div className="ice-form">
+        <div className="section-title">
+          <Hand aria-hidden="true" />
+          <span>
+            <b>Bienvenida de Messenger</b>
+            <span className="muted small">Lo que ve alguien que abre el chat de la página por primera vez, antes de escribir.</span>
+          </span>
+        </div>
+        <label className="field">
+          <span className="small">Saludo</span>
+          <textarea
+            rows={2}
+            value={form.greeting}
+            maxLength={limits.greetingMax}
+            disabled={!canManage || busy}
+            placeholder="Ej.: ¡Hola {{user_first_name}}! Somos Inversiones Mora Mora. Pregúntanos por cerámicas, sanitarios y más."
+            onChange={(e) => setForm({ ...form, greeting: e.target.value })}
+          />
+          <span className="counter">
+            {form.greeting.length}/{limits.greetingMax} · {'{{user_first_name}}'} pone el nombre del cliente
+          </span>
+        </label>
+        <label className="toggle-row">
+          <span>
+            <b className="small">Botón «Empezar»</b>
+            <span className="muted small">Al tocarlo, el bot saluda. Hace falta si hay menú.</span>
+          </span>
+          <span className="bot-setting-switch">
+            <input
+              type="checkbox"
+              checked={clean.getStarted}
+              disabled={!canManage || busy || clean.menu.length > 0}
+              onChange={(e) => setForm({ ...form, getStarted: e.target.checked })}
+            />
+            <span className={`switch ${clean.getStarted ? 'on' : ''}`} aria-hidden="true" />
+            <span className="sr-only">Mostrar el botón Empezar</span>
+          </span>
+        </label>
+        <span className="small">
+          <b>Menú fijo</b> <span className="muted">(hasta {limits.menuMax} botones; al tocar uno, el bot recibe ese texto)</span>
+        </span>
+        <ol className="ice-list">
+          {form.menu.map((m, i) => (
+            <li key={i}>
+              <span className="ice-num" aria-hidden="true">
+                {i + 1}
+              </span>
+              <span className="ice-input">
+                <input
+                  value={m}
+                  maxLength={limits.menuTitleMax}
+                  disabled={!canManage || busy}
+                  placeholder={['Ver catálogo', 'Hablar con un asesor', 'Ubicación y horario'][i] ?? 'Texto del botón'}
+                  aria-label={`Botón ${i + 1} del menú`}
+                  autoFocus={i === form.menu.length - 1 && m === ''}
+                  onChange={(e) => setForm({ ...form, menu: form.menu.map((x, j) => (j === i ? e.target.value : x)) })}
+                />
+                <span className="ice-count">
+                  {m.length}/{limits.menuTitleMax}
+                </span>
+              </span>
+              {canManage && (
+                <button type="button" className="icon-btn" onClick={() => setForm({ ...form, menu: form.menu.filter((_, j) => j !== i) })} disabled={busy} aria-label={`Quitar el botón ${i + 1}`}>
+                  <X aria-hidden="true" />
+                </button>
+              )}
+            </li>
+          ))}
+        </ol>
+        {canManage && (
+          <div className="ice-actions">
+            {form.menu.length < limits.menuMax && (
+              <button type="button" className="btn ghost small" onClick={() => setForm({ ...form, menu: [...form.menu, ''] })} disabled={busy}>
+                <Plus aria-hidden="true" /> Agregar botón
+              </button>
+            )}
+            <button type="button" className="btn small primary" onClick={() => void save()} disabled={busy || !changed}>
+              {busy ? 'Guardando…' : 'Guardar bienvenida'}
+            </button>
+          </div>
+        )}
+        {notice && (
+          <p role="status" className={`small ${notice.ok ? 'ok-text' : 'error'}`}>
+            {notice.text}
+          </p>
+        )}
+      </div>
+      <figure className="ice-phone facebook" aria-label="Vista previa en el teléfono">
+        <div className="ice-phone-head">
+          <ChannelBadge channel="facebook" />
+          <span>{accountName}</span>
+        </div>
+        <div className="ice-phone-body">
+          {clean.greeting ? <p className="small welcome-text">{clean.greeting.replace(/\{\{user_first_name\}\}/g, firstName)}</p> : <p className="muted small">Sin saludo</p>}
+          {clean.getStarted && <span className="welcome-start">Empezar</span>}
+          {clean.menu.length > 0 && (
+            <div className="welcome-menu">
+              {clean.menu.map((m) => (
+                <span key={m}>{m}</span>
+              ))}
+            </div>
+          )}
+        </div>
+        <figcaption className="muted small">Así lo ve el cliente</figcaption>
+      </figure>
+    </div>
   );
 }
 
@@ -383,13 +543,14 @@ function HowItWorks({ which }: { which: Which }) {
   const items =
     which === 'instagram'
       ? [
-          'Responde los mensajes directos con fotos del catálogo, igual que en WhatsApp.',
+          'Responde los mensajes directos; si muestra varios productos, van en un carrusel con botones.',
           'Contesta las respuestas a las historias y agradece cuando mencionan a la tienda.',
-          'Los comentarios llegan a esta página para contestarlos por privado.',
+          'Los comentarios llegan a esta página para contestarlos por privado y en público.',
           'Si el cliente pide precio o un asesor, la conversación pasa a la bandeja.',
         ]
       : [
-          'Responde los mensajes de la página con fotos del catálogo, igual que en WhatsApp.',
+          'Responde los mensajes de la página; si muestra varios productos, van en un carrusel con botones.',
+          'Los comentarios de las publicaciones llegan aquí para contestarlos por privado y en público.',
           'Si el cliente pide precio o un asesor, la conversación pasa a la bandeja.',
           'Después de 24 horas sin respuesta del cliente, solo un asesor puede escribirle (hasta 7 días).',
         ];
@@ -411,7 +572,7 @@ function HowItWorks({ which }: { which: Which }) {
   );
 }
 
-const MEDIA_LABEL: Record<string, string> = { REELS: 'Reel', FEED: 'Publicación', STORY: 'Historia', AD: 'Anuncio' };
+const MEDIA_LABEL: Record<string, string> = { REELS: 'Reel', FEED: 'Publicación', STORY: 'Historia', AD: 'Anuncio', FB_POST: 'Publicación', TIKTOK_VIDEO: 'Video' };
 
 type Filter = 'pending' | 'done' | 'all';
 const FILTERS: { id: Filter; label: string }[] = [
@@ -420,21 +581,21 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: 'all', label: 'Todos' },
 ];
 
-/** Comentarios de clientes en las publicaciones de Instagram, para contestarlos por privado. */
-function Comments({ tick, onOpenConversation }: { tick: number; onOpenConversation: (id: string) => void }) {
+/** Comentarios de clientes en las publicaciones (Instagram o la página de Facebook). */
+function Comments({ tick, channel, onOpenConversation }: { tick: number; channel: 'instagram' | 'messenger'; onOpenConversation: (id: string) => void }) {
   const [data, setData] = useState<CommentsResponse | null>(null);
   const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>('pending');
   useEffect(() => {
     api
-      .comments()
+      .comments(channel)
       .then((r) => {
         setData(r);
         setError(null);
       })
       .catch(() => setError('No se pudieron cargar los comentarios.'));
-  }, [tick, reload]);
+  }, [tick, reload, channel]);
   if (error) return <p className="error">{error}</p>;
   if (!data) return null;
 
@@ -452,7 +613,9 @@ function Comments({ tick, onOpenConversation }: { tick: number; onOpenConversati
           <MessageCircle aria-hidden="true" />
           <span>
             <b>Comentarios en las publicaciones</b>
-            <span className="muted small">Cada comentario se puede contestar con un solo mensaje privado, dentro de 7 días.</span>
+            <span className="muted small">
+              Cada comentario se puede contestar con un solo mensaje privado (dentro de 7 días) y también en público, debajo del comentario.
+            </span>
           </span>
         </div>
         {counts.pending > 0 && <span className="chip warn-chip">{counts.pending} sin contestar</span>}
@@ -491,7 +654,9 @@ function Comments({ tick, onOpenConversation }: { tick: number; onOpenConversati
             filter === 'pending'
               ? data.items.length
                 ? 'No quedan comentarios esperando respuesta.'
-                : 'Cuando un cliente comente una publicación o un reel, aparece aquí.'
+                : channel === 'instagram'
+                  ? 'Cuando un cliente comente una publicación o un reel, aparece aquí.'
+                  : 'Cuando un cliente comente una publicación de la página, aparece aquí.'
               : 'Todavía no hay comentarios contestados.'
           }
         />
@@ -499,7 +664,7 @@ function Comments({ tick, onOpenConversation }: { tick: number; onOpenConversati
         <ul className="comment-list">
           <AnimatePresence initial={false}>
             {shown.map((c) => (
-              <CommentRow key={c.id} c={c} onDone={() => setReload((r) => r + 1)} onOpenConversation={onOpenConversation} />
+              <CommentRow key={c.id} c={c} canManage={data.canManage} onDone={() => setReload((r) => r + 1)} onOpenConversation={onOpenConversation} />
             ))}
           </AnimatePresence>
         </ul>
@@ -511,14 +676,16 @@ function Comments({ tick, onOpenConversation }: { tick: number; onOpenConversati
 function AutoReply({ settings, canManage, onSaved }: { settings: CommentsResponse['settings']; canManage: boolean; onSaved: () => void }) {
   const [on, setOn] = useState(settings.autoReply);
   const [text, setText] = useState(settings.replyText);
+  const [pub, setPub] = useState(settings.publicReply);
+  const [pubText, setPubText] = useState(settings.publicReplyText);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
-  const changed = on !== settings.autoReply || text.trim() !== settings.replyText;
+  const changed = on !== settings.autoReply || text.trim() !== settings.replyText || pub !== settings.publicReply || pubText.trim() !== settings.publicReplyText;
   const save = async () => {
     setBusy(true);
     setNotice(null);
     try {
-      await api.setCommentSettings({ autoReply: on, replyText: text.trim() });
+      await api.setCommentSettings({ autoReply: on, replyText: text.trim(), publicReply: pub, publicReplyText: pubText.trim() });
       setNotice({ ok: true, text: 'Guardado.' });
       playSound('saved');
       onSaved();
@@ -554,9 +721,26 @@ function AutoReply({ settings, canManage, onSaved }: { settings: CommentsRespons
         {on && (
           <motion.div className="auto-reply-body" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} transition={spring}>
             <label className="field">
-              <span className="small">Mensaje que manda el bot</span>
+              <span className="small">Mensaje privado que manda el bot</span>
               <textarea value={text} rows={2} maxLength={1000} disabled={!canManage || busy} onChange={(e) => setText(e.target.value)} />
             </label>
+            <label className="toggle-row">
+              <span>
+                <b className="small">También contestar en público</b>
+                <span className="muted small">Debajo del comentario, para que otros vean que la tienda responde.</span>
+              </span>
+              <span className="bot-setting-switch">
+                <input type="checkbox" checked={pub} disabled={!canManage || busy} onChange={(e) => setPub(e.target.checked)} />
+                <span className={`switch ${pub ? 'on' : ''}`} aria-hidden="true" />
+                <span className="sr-only">También contestar en público</span>
+              </span>
+            </label>
+            {pub && (
+              <label className="field">
+                <span className="small">Respuesta pública</span>
+                <textarea value={pubText} rows={2} maxLength={1000} disabled={!canManage || busy} onChange={(e) => setPubText(e.target.value)} />
+              </label>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -564,7 +748,7 @@ function AutoReply({ settings, canManage, onSaved }: { settings: CommentsRespons
         <div className="auto-reply-actions">
           {notice && <span className={`small ${notice.ok ? 'ok-text' : 'error'}`}>{notice.text}</span>}
           {canManage && changed && (
-            <button type="button" className="btn small primary" onClick={() => void save()} disabled={busy || (on && !text.trim())}>
+            <button type="button" className="btn small primary" onClick={() => void save()} disabled={busy || (on && !text.trim()) || (pub && !pubText.trim())}>
               {busy ? 'Guardando…' : 'Guardar'}
             </button>
           )}
@@ -574,19 +758,47 @@ function AutoReply({ settings, canManage, onSaved }: { settings: CommentsRespons
   );
 }
 
-function CommentRow({ c, onDone, onOpenConversation }: { c: SocialComment; onDone: () => void; onOpenConversation: (id: string) => void }) {
-  const [open, setOpen] = useState(false);
+function CommentRow({ c, canManage, onDone, onOpenConversation }: { c: SocialComment; canManage: boolean; onDone: () => void; onOpenConversation: (id: string) => void }) {
+  const [open, setOpen] = useState<null | 'private' | 'public'>(null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const name = c.author ? `@${c.author}` : 'Cliente';
+  const name = c.authorName ?? (c.author ? `@${c.author}` : 'Cliente');
+  const sendPublic = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.replyCommentPublic(c.id, text.trim());
+      playSound('sent');
+      setOpen(null);
+      setText('');
+      onDone();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'No se pudo enviar.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const toggleHidden = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.hideComment(c.id, !c.hidden);
+      onDone();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'No se pudo cambiar.');
+    } finally {
+      setBusy(false);
+    }
+  };
   const send = async () => {
     setBusy(true);
     setError(null);
     try {
       await api.replyComment(c.id, text.trim());
       playSound('sent');
-      setOpen(false);
+      setOpen(null);
+      setText('');
       onDone();
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'No se pudo enviar.');
@@ -606,15 +818,44 @@ function CommentRow({ c, onDone, onOpenConversation }: { c: SocialComment; onDon
     }
   };
   return (
-    <motion.li className={`comment ${c.status} ${c.canReply ? 'waiting' : ''}`} layout initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.97 }} transition={spring}>
-      <Avatar name={c.author ?? 'Cliente'} size="sm" />
+    <motion.li
+      className={`comment ${c.status} ${c.canReply ? 'waiting' : ''} ${c.hidden ? 'is-hidden' : ''}`}
+      layout
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.97 }}
+      transition={spring}
+    >
+      <Avatar name={c.authorName ?? c.author ?? 'Cliente'} size="sm" />
       <div className="comment-body">
         <div className="comment-meta">
           <b>{name}</b>
           <span className="chip muted-chip">{MEDIA_LABEL[c.mediaType ?? ''] ?? 'Publicación'}</span>
+          {c.hidden && <span className="chip warn-chip">Oculto</span>}
           <span className="muted small comment-time">{ago(c.at)}</span>
+          {canManage && c.canHide && (
+            <button
+              type="button"
+              className="icon-btn comment-hide"
+              onClick={() => void toggleHidden()}
+              disabled={busy}
+              title={c.hidden ? 'Volver a mostrar el comentario' : 'Ocultar el comentario (spam o insultos): solo lo sigue viendo quien lo escribió'}
+              aria-label={c.hidden ? 'Volver a mostrar el comentario' : 'Ocultar el comentario'}
+            >
+              {c.hidden ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
+            </button>
+          )}
         </div>
         <p className="comment-text">{c.text || <span className="muted">(sin texto)</span>}</p>
+        {c.publicReply && (
+          <div className="comment-answer public">
+            <span className="small">
+              <b>{c.publicReply.by}</b> respondió en público
+            </span>
+            <p className="small">«{c.publicReply.text}»</p>
+          </div>
+        )}
+        {c.publicError && !c.publicReply && <p className="error small">No se pudo responder en público: {c.publicError}</p>}
 
         {c.status === 'replied' && c.reply && (
           <div className="comment-answer">
@@ -635,14 +876,23 @@ function CommentRow({ c, onDone, onOpenConversation }: { c: SocialComment; onDon
           <p className="muted small">Pasaron más de 7 días: Instagram ya no deja contestarlo por privado.</p>
         )}
 
-        {c.canReply && !open && (
+        {!open && (c.canReply || c.canReplyPublic) && (
           <div className="comment-actions">
-            <button type="button" className="btn small primary" onClick={() => setOpen(true)} disabled={busy}>
-              Contestar por privado
-            </button>
-            <button type="button" className="btn ghost small" onClick={() => void ignore()} disabled={busy}>
-              No hace falta
-            </button>
+            {c.canReply && (
+              <button type="button" className="btn small primary" onClick={() => setOpen('private')} disabled={busy}>
+                Contestar por privado
+              </button>
+            )}
+            {c.canReplyPublic && (
+              <button type="button" className="btn small" onClick={() => setOpen('public')} disabled={busy}>
+                Responder en público
+              </button>
+            )}
+            {c.canReply && (
+              <button type="button" className="btn ghost small" onClick={() => void ignore()} disabled={busy}>
+                No hace falta
+              </button>
+            )}
           </div>
         )}
         {open && (
@@ -652,18 +902,18 @@ function CommentRow({ c, onDone, onOpenConversation }: { c: SocialComment; onDon
               rows={3}
               maxLength={1000}
               onChange={(e) => setText(e.target.value)}
-              placeholder={`Escríbele a ${name} por privado…`}
-              aria-label="Mensaje privado"
+              placeholder={open === 'private' ? `Escríbele a ${name} por privado…` : 'Respuesta que verán todos debajo del comentario…'}
+              aria-label={open === 'private' ? 'Mensaje privado' : 'Respuesta pública'}
               autoFocus
             />
             <div className="comment-reply-foot">
-              <span className="muted small">Se puede mandar uno solo por comentario.</span>
+              <span className="muted small">{open === 'private' ? 'Se puede mandar uno solo por comentario.' : 'La verán todos los que miren la publicación.'}</span>
               <span className="comment-reply-btns">
-                <button type="button" className="btn ghost small" onClick={() => setOpen(false)} disabled={busy}>
+                <button type="button" className="btn ghost small" onClick={() => setOpen(null)} disabled={busy}>
                   Cancelar
                 </button>
-                <button type="button" className="btn small primary" onClick={() => void send()} disabled={busy || !text.trim()}>
-                  {busy ? 'Enviando…' : 'Enviar'}
+                <button type="button" className="btn small primary" onClick={() => void (open === 'private' ? send() : sendPublic())} disabled={busy || !text.trim()}>
+                  {busy ? 'Enviando…' : open === 'private' ? 'Enviar' : 'Publicar'}
                 </button>
               </span>
             </div>

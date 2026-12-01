@@ -9,6 +9,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import { z } from 'zod';
 import { signMetaPayload } from '@zenith/channel-whatsapp';
+import { signTikTokBody } from '@zenith/channel-tiktok';
 
 /**
  * Simulador local del bot. Hace dos papeles:
@@ -19,7 +20,7 @@ import { signMetaPayload } from '@zenith/channel-whatsapp';
  *    devuelve los estados "entregado" y "leído".
  * Todo el resto del sistema (gateway, colas, worker, BD, ventanas de mensajería) es el real.
  */
-export type SimChannel = 'whatsapp' | 'messenger' | 'instagram';
+export type SimChannel = 'whatsapp' | 'messenger' | 'instagram' | 'tiktok';
 export interface SimulatorDeps {
   gatewayUrl: string;
   metaAppSecret: string;
@@ -27,6 +28,9 @@ export interface SimulatorDeps {
   /** Página de Facebook simulada (Messenger) y cuenta de Instagram vinculada. */
   pageId?: string;
   instagramId?: string;
+  /** TikTok: secreto de la app (firma de los webhooks) y cuenta del negocio simulada. */
+  tiktokAppSecret?: string;
+  tiktokBusinessId?: string;
   fetch?: typeof fetch;
   /**
    * Archivo donde se recuerdan los clientes de Messenger e Instagram entre reinicios (con
@@ -84,12 +88,28 @@ export interface BotMessage {
   file?: { url: string; name: string; kind: 'video' | 'document'; mime?: string; size?: number };
   /** Canal por el que salió. */
   channel?: SimChannel;
+  /** Carrusel de productos (plantilla genérica de Messenger e Instagram). */
+  cards?: { title: string; subtitle?: string; image?: string; buttons: { title: string; payload: string }[] }[];
+  /** Aviso que el cliente ve aparte del chat (por ejemplo, la tienda le contestó un comentario). */
+  note?: boolean;
   at: string;
 }
 
+export const SIM_TIKTOK_BUSINESS_ID = 'sim-tiktok-business-777';
+/** TikTok: la conversación de cada cliente simulado (para contestarle) y su id estable. */
+export const tiktokConversationId = (from: string) => `tt-conv-${from}`;
+const tiktokUserId = (from: string) => `tt-user-${from}`;
+
 export const SIM_PAGE_ID = '100000000000777';
 export const SIM_INSTAGRAM_ID = '17841400000000777';
-const channelSchema = z.enum(['whatsapp', 'messenger', 'instagram']).default('whatsapp');
+const channelSchema = z.enum(['whatsapp', 'messenger', 'instagram', 'tiktok']).default('whatsapp');
+
+/** El cliente entra desde un anuncio o desde un enlace con referencia (m.me, ig.me, wa.me, TikTok.me). */
+const referralSchema = z.object({
+  source: z.enum(['ad', 'link']),
+  ref: z.string().trim().regex(/^[\w=-]{1,100}$/, 'Referencia: letras, números, guion o =').optional(),
+  adTitle: z.string().trim().min(1).max(100).optional(),
+});
 
 const customerSchema = z.object({
   from: z.string().regex(/^\d{8,15}$/, 'Número inválido'),
@@ -109,6 +129,9 @@ const sendSchema = z.object({
   story: z.enum(['reply', 'mention']).optional(),
   /** El cliente tocó una pregunta al abrir el chat (el texto es la pregunta). */
   iceBreaker: z.boolean().optional(),
+  /** Botón con payload propio (carrusel, botón Empezar, menú de Messenger). */
+  payload: z.string().trim().min(1).max(1000).optional(),
+  referral: referralSchema.optional(),
   channel: channelSchema,
 });
 
@@ -382,10 +405,39 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     if (!parsed.success) {
       return reply.code(400).send({ error: { code: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Datos inválidos' } });
     }
-    const { from, name, text, button, replyTo, channel, story, iceBreaker } = parsed.data;
+    const { from, name, text, button, replyTo, channel, story, iceBreaker, payload, referral } = parsed.data;
     const id = channel === 'whatsapp' ? `wamid.SIM${Date.now()}${++seq}` : `m_SIM${Date.now()}${++seq}`;
     inbound.set(id, from);
+    if (channel === 'tiktok') {
+      // TikTok.me o anuncio: primero llega el aviso de origen, después el mensaje.
+      if (referral) {
+        const ok = await postTikTok(from, name, 'im_referral_msg', {
+          referral:
+            referral.source === 'ad'
+              ? { source: 'ad', ad: { advertiser_id: 'SIM-ADV', ad_id: 'SIM-AD-TT-1', ad_name: referral.adTitle ?? 'Anuncio de TikTok', timestamp: Date.now() } }
+              : { source: 'short_link', short_link: { ref: referral.ref ?? 'tiktok', prefilled_message: text } },
+        });
+        if (!ok.ok) return reply.code(502).send({ error: { code: 'gateway', message: ok.message } });
+      }
+      const sent = await postTikTok(from, name, 'im_receive_msg', {
+        message_id: id,
+        type: 'text',
+        text: { body: text },
+        ...(replyTo ? { referenced_message_info: { referenced_message_id: replyTo } } : {}),
+      });
+      return sent.ok ? { ok: true, id } : reply.code(502).send({ error: { code: 'gateway', message: sent.message } });
+    }
     if (channel !== 'whatsapp') {
+      // Botón propio (carrusel, Empezar, menú): postback con su payload.
+      if (payload) {
+        const ref = referral ? metaReferral(referral) : undefined;
+        return sendCustomerWebhook(reply, from, name, id, { postback: { title: text, payload, mid: id, ...(ref ? { referral: ref } : {}) } }, channel);
+      }
+      // Enlace m.me / ig.me de alguien que ya escribió: llega primero el aviso de origen suelto.
+      if (referral?.source === 'link') {
+        rememberMetaUser(from, { channel, name });
+        await postWebhook(metaEnvelope(channel, { sender: { id: from }, referral: metaReferral(referral) }), channel).catch(() => undefined);
+      }
       // Pregunta al abrir el chat: llega como postback con la pregunta y su payload.
       if (iceBreaker) {
         const payload = (iceBreakers.get(channel === 'instagram' ? 'instagram' : 'messenger') ?? []).find((i) => i.question === text)?.payload ?? text;
@@ -398,13 +450,229 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
       if (story === 'mention') {
         return sendCustomerWebhook(reply, from, name, id, { attachments: [{ type: 'story_mention', payload: { url: `${STORY_URL}?m=${seq}` } }] }, channel);
       }
-      const message = replyTo ? { text, reply_to: { mid: replyTo } } : { text };
+      const message = {
+        text,
+        ...(replyTo ? { reply_to: { mid: replyTo } } : {}),
+        // Primer mensaje desde un anuncio "clic para enviar mensaje".
+        ...(referral?.source === 'ad' ? { referral: metaReferral(referral) } : {}),
+      };
       return sendCustomerWebhook(reply, from, name, id, button ? { postback: { title: text, payload: text, mid: id } } : message, channel);
     }
     const content = button
       ? { type: 'button', button: { text, payload: text } }
-      : { type: 'text', text: { body: text }, ...(replyTo ? { context: { from: deps.phoneNumberId, id: replyTo } } : {}) };
+      : {
+          type: 'text',
+          text: { body: text },
+          ...(replyTo ? { context: { from: deps.phoneNumberId, id: replyTo } } : {}),
+          // Anuncio "clic para WhatsApp" (o enlace wa.me: WhatsApp no avisa el origen del enlace).
+          ...(referral?.source === 'ad'
+            ? {
+                referral: {
+                  source_url: 'https://fb.me/simulador-anuncio',
+                  source_id: 'SIM-AD-WA-1',
+                  source_type: 'ad',
+                  headline: referral.adTitle ?? 'Anuncio de WhatsApp',
+                  media_type: 'image',
+                },
+              }
+            : {}),
+        };
     return sendCustomerWebhook(reply, from, name, id, content);
+  });
+
+  /** Referral de Meta como lo mandan Messenger e Instagram. */
+  function metaReferral(r: z.infer<typeof referralSchema>) {
+    return r.source === 'ad'
+      ? { ref: r.ref, ad_id: 'SIM-AD-1', source: 'ADS', type: 'OPEN_THREAD', ads_context_data: { ad_title: r.adTitle ?? 'Anuncio de prueba', photo_url: `${STORY_URL}?ad=1` } }
+      : { ref: r.ref ?? 'enlace', source: 'SHORTLINK', type: 'OPEN_THREAD' };
+  }
+
+  // ---------------------------------------------------------------- TikTok (cliente y API)
+
+  const tiktokBusinessId = deps.tiktokBusinessId ?? SIM_TIKTOK_BUSINESS_ID;
+  /** Clientes de TikTok: conversación → número del cliente simulado. */
+  const tiktokUsers = new Map<string, { from: string; name: string }>();
+  /** Mensajes del negocio a cada conversación desde el último mensaje del cliente (TikTok deja 10 en 48 h). */
+  const tiktokSentSince = new Map<string, number>();
+
+  async function postTikTok(from: string, name: string, event: string, content: Record<string, unknown>): Promise<{ ok: true } | { ok: false; message: string }> {
+    if (!deps.tiktokAppSecret) return { ok: false, message: 'Falta TIKTOK_APP_SECRET en el simulador (el mismo que usa el gateway)' };
+    const conversationId = tiktokConversationId(from);
+    tiktokUsers.set(conversationId, { from, name });
+    if (event === 'im_receive_msg') tiktokSentSince.set(conversationId, 0);
+    const username = name.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '') || 'cliente';
+    const body = JSON.stringify({
+      client_key: 'sim-tiktok-app',
+      event,
+      create_time: Math.floor(Date.now() / 1000),
+      user_openid: tiktokBusinessId,
+      content: JSON.stringify({
+        from: username,
+        to: 'inversionesmoramora',
+        unique_identifier: tiktokUserId(from),
+        from_user: { id: tiktokUserId(from), role: 'personal_account' },
+        to_user: { id: tiktokBusinessId, role: 'business_account' },
+        conversation_id: conversationId,
+        timestamp: Date.now(),
+        scene_type: 0,
+        is_follower: false,
+        message_tag: { source: 'APP' },
+        ...content,
+      }),
+    });
+    try {
+      const res = await doFetch(new URL('/webhooks/tiktok', deps.gatewayUrl), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'tiktok-signature': signTikTokBody(body, deps.tiktokAppSecret) },
+        body,
+      });
+      return res.status === 200 ? { ok: true } : { ok: false, message: `El gateway respondió ${res.status}` };
+    } catch {
+      return { ok: false, message: `No se pudo conectar con el gateway en ${deps.gatewayUrl}` };
+    }
+  }
+
+  const ttReply = (code: number, message: string, data: Record<string, unknown> = {}) => ({ code, message, request_id: `sim-${Date.now()}`, data });
+  const ttToken = (req: import('fastify').FastifyRequest) => /^tt-access-/.test(String(req.headers['access-token'] ?? ''));
+
+  /** Autorización: el código "simulador" da tokens de la cuenta de prueba. */
+  app.post('/open_api/v1.3/tt_user/oauth2/token/', async (req) => {
+    const b = (req.body ?? {}) as Record<string, string>;
+    if (!b.client_id || !b.client_secret || b.grant_type !== 'authorization_code' || !b.auth_code) return ttReply(40002, 'Parameter error');
+    return ttReply(0, 'OK', {
+      access_token: `tt-access-${Date.now()}`,
+      refresh_token: `tt-refresh-${Date.now()}`,
+      open_id: tiktokBusinessId,
+      scope: 'message.list.read,message.list.send,message.list.manage,user.info.basic',
+      expires_in: 86_400,
+      refresh_token_expires_in: 31_536_000,
+      token_type: 'Bearer',
+    });
+  });
+  app.post('/open_api/v1.3/tt_user/oauth2/refresh_token/', async (req) => {
+    const b = (req.body ?? {}) as Record<string, string>;
+    if (!b.client_id || !b.client_secret || b.grant_type !== 'refresh_token' || !/^tt-refresh-/.test(b.refresh_token ?? '')) return ttReply(40105, 'Invalid refresh token');
+    return ttReply(0, 'OK', {
+      access_token: `tt-access-${Date.now()}`,
+      refresh_token: b.refresh_token,
+      open_id: tiktokBusinessId,
+      scope: 'message.list.read,message.list.send,message.list.manage',
+      expires_in: 86_400,
+      refresh_token_expires_in: 30_000_000,
+    });
+  });
+
+  /** Envío: texto, foto, tarjeta de preguntas y acciones ("escribiendo", "visto"). */
+  app.post('/open_api/v1.3/business/message/send/', async (req) => {
+    if (!ttToken(req)) return ttReply(40105, 'Invalid or incorrect access token');
+    const b = (req.body ?? {}) as Record<string, any>;
+    if (b.business_id !== tiktokBusinessId) return ttReply(40001, 'No permission');
+    if (b.recipient_type !== 'CONVERSATION' || typeof b.recipient !== 'string') return ttReply(40002, 'Parameter error: recipient');
+    const user = tiktokUsers.get(b.recipient);
+    if (!user) return ttReply(40007, 'The conversation does not exist');
+    if (b.message_type === 'SENDER_ACTION') {
+      bus.emit('read', { to: user.from, typing: b.sender_action === 'TYPING' });
+      return ttReply(0, 'OK', { message: { message_id: '' } });
+    }
+    // Como TikTok: hasta 10 mensajes por cada mensaje del cliente.
+    const used = tiktokSentSince.get(b.recipient) ?? 0;
+    if (used >= 10) return ttReply(40064, 'The message is blocked due to limitation of direct message rules');
+    let text = '';
+    let image: string | undefined;
+    let buttons: string[] | undefined;
+    if (b.message_type === 'TEXT') {
+      text = String(b.text?.body ?? '');
+      if (!text || text.length > 6000) return ttReply(40002, 'Parameter error: text');
+    } else if (b.message_type === 'IMAGE') {
+      if (!media.has(b.image?.media_id)) return ttReply(40007, 'Media not found');
+      image = `/sim-media/${encodeURIComponent(b.image.media_id)}`;
+    } else if (b.message_type === 'TEMPLATE' && b.template?.type === 'QA_BUTTON_CARD') {
+      const title = String(b.template.title ?? '');
+      const list = Array.isArray(b.template.buttons) ? b.template.buttons : [];
+      if (!title || title.length > 40 || !list.length || list.length > 3 || list.some((x: any) => !x?.title || String(x.title).length > 20)) {
+        return ttReply(40002, 'Parameter error: template');
+      }
+      text = title;
+      buttons = list.map((x: any) => String(x.title));
+    } else {
+      return ttReply(40002, 'Parameter error: message_type');
+    }
+    tiktokSentSince.set(b.recipient, used + 1);
+    const message: BotMessage = {
+      id: `tt-msg-${Date.now()}${++seq}`,
+      to: user.from,
+      text,
+      channel: 'tiktok',
+      ...(image ? { image } : {}),
+      ...(buttons ? { buttons } : {}),
+      at: new Date().toISOString(),
+    };
+    botMessages.push(message);
+    bus.emit('bot', message);
+    // El cliente lo ve un momento después: TikTok avisa "visto" hasta ese mensaje.
+    setTimeout(() => {
+      void postTikTok(user.from, user.name, 'im_mark_read_msg', { read: { last_read_timestamp: Date.now() } }).catch(() => undefined);
+    }, (deps.statusDelayMs ?? 400) * 2);
+    return ttReply(0, 'OK', { message: { message_id: message.id } });
+  });
+
+  /** Subida de fotos para mensajes (JPG o PNG, hasta 3 MB). */
+  app.post('/open_api/v1.3/business/message/media/upload/', async (req) => {
+    if (!ttToken(req)) return ttReply(40105, 'Invalid or incorrect access token');
+    let data: Buffer | null = null;
+    let mime = '';
+    let businessId = '';
+    let mediaType = '';
+    try {
+      for await (const part of req.parts()) {
+        if (part.type === 'file') {
+          data = await part.toBuffer();
+          mime = part.mimetype;
+        } else if (part.fieldname === 'business_id') businessId = String(part.value);
+        else if (part.fieldname === 'media_type') mediaType = String(part.value);
+      }
+    } catch {
+      return ttReply(40002, 'Parameter error: file');
+    }
+    if (businessId !== tiktokBusinessId) return ttReply(40001, 'No permission');
+    if (mediaType !== 'IMAGE' || !data) return ttReply(40002, 'Parameter error');
+    if (mime !== 'image/jpeg' && mime !== 'image/png') return ttReply(40908, 'The file type is unsupported');
+    if (data.length > 3 * 1024 * 1024) return ttReply(40002, 'File size exceeds 3MB');
+    const id = `tt-media-${Date.now()}${++seq}`;
+    media.set(id, { mime, data });
+    return ttReply(0, 'OK', { media_id: id });
+  });
+
+  /** Url de descarga de un archivo que mandó el cliente. */
+  app.post('/open_api/v1.3/business/message/media/download/', async (req) => {
+    if (!ttToken(req)) return ttReply(40105, 'Invalid or incorrect access token');
+    const b = (req.body ?? {}) as Record<string, string>;
+    if (!b.media_id || !media.has(b.media_id) || !tiktokUsers.has(b.conversation_id ?? '')) return ttReply(40007, 'Media not found');
+    return ttReply(0, 'OK', { download_url: `${req.protocol}://${req.headers.host ?? 'localhost'}/sim-media/${encodeURIComponent(b.media_id)}` });
+  });
+
+  /** Foto del cliente por TikTok (el webhook lleva el media_id; el negocio la pide por la API). */
+  app.post('/api/tiktok/send-image', async (req, reply) => {
+    let file;
+    try {
+      file = await req.file();
+    } catch {
+      return reply.code(400).send({ error: { code: 'invalid_input', message: 'Se espera multipart/form-data' } });
+    }
+    if (!file || !MEDIA_TYPES.has(file.mimetype)) return reply.code(400).send({ error: { code: 'invalid_input', message: 'Solo JPEG o PNG' } });
+    const data = await file.toBuffer();
+    const field = (n: string) => {
+      const f = file.fields[n];
+      const one = Array.isArray(f) ? f[0] : f;
+      return one && 'value' in one && typeof one.value === 'string' ? one.value : '';
+    };
+    const from = field('from');
+    if (!/^\d{8,15}$/.test(from)) return reply.code(400).send({ error: { code: 'invalid_input', message: 'Número inválido' } });
+    const mediaId = `tt-in-${Date.now()}${++seq}`;
+    media.set(mediaId, { mime: file.mimetype, data });
+    const id = `tt-in-msg-${Date.now()}${++seq}`;
+    const sent = await postTikTok(from, field('name') || 'Cliente', 'im_receive_msg', { message_id: id, type: 'image', image: { media_id: mediaId } });
+    return sent.ok ? { ok: true, id, image: `/sim-media/${mediaId}` } : reply.code(502).send({ error: { code: 'gateway', message: sent.message } });
   });
 
   /**
@@ -494,6 +762,15 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
       return reply.code(400).send({ error: { code: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Datos inválidos' } });
     }
     const { from, name, messageId, emoji, channel } = parsed.data;
+    if (channel === 'tiktok') {
+      // TikTok manda la reacción como un mensaje de tipo "reaction".
+      const sent = await postTikTok(from, name, 'im_receive_msg', {
+        message_id: `tt-react-${Date.now()}${++seq}`,
+        type: 'reaction',
+        reaction: [{ operation: emoji ? 'ADD' : 'REMOVE', type: 'EMOJI', ...(emoji ? { emoji } : {}), original_msg_id: messageId, timestamp: Date.now() }],
+      });
+      return sent.ok ? { ok: true } : reply.code(502).send({ error: { code: 'gateway', message: sent.message } });
+    }
     let status: number;
     try {
       if (channel !== 'whatsapp') {
@@ -566,6 +843,7 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
   ) {
     let status: number;
     try {
+      if (channel === 'tiktok') throw new Error('TikTok va por postTikTok');
       if (channel !== 'whatsapp') {
         rememberMetaUser(from, { channel, name });
         const event = 'postback' in content ? { sender: { id: from }, ...content } : { sender: { id: from }, message: { mid: id, ...content } };
@@ -619,6 +897,7 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     const parsed = customerSchema.safeParse({ from: field('from'), name: field('name'), channel: field('channel'), ...(caption ? { caption } : {}) });
     if (!parsed.success) return bad(parsed.error.issues[0]?.message ?? 'Datos inválidos');
     const { from, name, channel } = parsed.data;
+    if (channel === 'tiktok') return bad('Para TikTok usa /api/tiktok/send-image');
 
     const mediaId = `${Date.now()}${++seq}`;
     media.set(mediaId, { mime: file.mimetype, data });
@@ -826,14 +1105,39 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     message: z
       .object({
         text: z.string().optional(),
-        attachment: z.object({ type: z.string(), payload: z.object({ attachment_id: z.string() }) }).optional(),
+        attachment: z
+          .union([
+            z.object({ type: z.enum(['image', 'video', 'audio', 'file']), payload: z.object({ attachment_id: z.string() }) }),
+            // Carrusel (plantilla genérica): hasta 10 tarjetas, títulos de hasta 80, hasta 3 botones.
+            z.object({
+              type: z.literal('template'),
+              payload: z.object({
+                template_type: z.literal('generic'),
+                elements: z
+                  .array(
+                    z.object({
+                      title: z.string().min(1).max(80),
+                      subtitle: z.string().max(80).optional(),
+                      image_url: z.string().url().optional(),
+                      buttons: z
+                        .array(z.object({ type: z.enum(['postback', 'web_url']), title: z.string().min(1).max(20), payload: z.string().max(1000).optional(), url: z.string().optional() }))
+                        .max(3)
+                        .optional(),
+                    }),
+                  )
+                  .min(1)
+                  .max(10),
+              }),
+            }),
+          ])
+          .optional(),
         quick_replies: z.array(z.object({ content_type: z.literal('text'), title: z.string().min(1).max(20), payload: z.string().max(1000) })).max(13).optional(),
       })
       .optional(),
   });
 
-  /** Comentarios simulados de Instagram: id → quién comentó (y si ya se le contestó por privado). */
-  const comments = new Map<string, { from: string; replied: boolean }>();
+  /** Comentarios simulados (Instagram y Facebook): id → quién comentó (y si ya se le contestó por privado). */
+  const comments = new Map<string, { from: string; replied: boolean; channel: 'messenger' | 'instagram'; publicReplies?: number; hidden?: boolean }>();
 
   /**
    * POST /{page_id}/messages: Messenger y las cuentas de Instagram vinculadas. Como Meta: fuera
@@ -869,9 +1173,27 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     if (user.channel === 'instagram' && text && Buffer.byteLength(text, 'utf8') > 1000) {
       return reply.code(400).send({ error: { code: 100, message: 'El texto supera los 1000 bytes' } });
     }
-    const att = body.message?.attachment;
+    const anyAtt = body.message?.attachment;
+    let cards: BotMessage['cards'];
+    if (anyAtt?.type === 'template') {
+      // Como Meta: descarga cada foto al enviar; si alguna no se puede bajar, falla el envío.
+      for (const el of anyAtt.payload.elements) {
+        if (!el.subtitle && !el.image_url && !el.buttons?.length) return reply.code(400).send({ error: { code: 100, message: 'Cada tarjeta necesita algo además del título' } });
+        if (el.image_url) {
+          const res = await doFetch(el.image_url).catch(() => null);
+          if (!res?.ok) return reply.code(400).send({ error: { code: 100, message: `No se pudo bajar la foto de la tarjeta "${el.title}"` } });
+        }
+      }
+      cards = anyAtt.payload.elements.map((el) => ({
+        title: el.title,
+        ...(el.subtitle ? { subtitle: el.subtitle } : {}),
+        ...(el.image_url ? { image: el.image_url } : {}),
+        buttons: (el.buttons ?? []).filter((b) => b.type === 'postback').map((b) => ({ title: b.title, payload: b.payload ?? b.title })),
+      }));
+    }
+    const att = anyAtt && anyAtt.type !== 'template' ? anyAtt : undefined;
     if (att && !media.has(att.payload.attachment_id)) return reply.code(400).send({ error: { code: 100, message: 'Archivo desconocido' } });
-    if (!text && !att) return reply.code(400).send({ error: { code: 100, message: 'Mensaje vacío' } });
+    if (!text && !att && !cards) return reply.code(400).send({ error: { code: 100, message: 'Mensaje vacío' } });
     const fileUrl = att ? `/sim-media/${encodeURIComponent(att.payload.attachment_id)}` : null;
     const message: BotMessage = {
       id: `m_BOT${Date.now()}${++seq}`,
@@ -890,18 +1212,25 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
           }
         : {}),
       ...(body.message?.quick_replies?.length ? { buttons: body.message.quick_replies.map((q) => q.title) } : {}),
+      ...(cards ? { cards } : {}),
       at: new Date().toISOString(),
     };
     botMessages.push(message);
     bus.emit('bot', message);
-    // Messenger avisa la entrega por webhook (Instagram usa "visto", que el sistema no necesita).
+    // Messenger avisa la entrega y después el "visto" (hasta cuándo leyó); Instagram, el "visto"
+    // con el último mensaje que vio.
+    const delay = deps.statusDelayMs ?? 400;
     if (user.channel === 'messenger') {
       setTimeout(() => {
         void postWebhook(metaEnvelope('messenger', { sender: { id: to }, delivery: { mids: [message.id], watermark: Date.now() } }), 'messenger').catch(
           () => undefined,
         );
-      }, deps.statusDelayMs ?? 400);
+      }, delay);
     }
+    setTimeout(() => {
+      const read = user.channel === 'messenger' ? { watermark: Date.now() } : { mid: message.id };
+      void postWebhook(metaEnvelope(user.channel, { sender: { id: to }, read }), user.channel).catch(() => undefined);
+    }, delay * 3);
     return { recipient_id: to, message_id: message.id };
   }
 
@@ -1030,7 +1359,17 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     return { id: session };
   });
   app.addContentTypeParser(['image/jpeg', 'image/png', 'application/octet-stream'], { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
-  app.post<{ Params: { version: string; session: string } }>('/:version/:session', async (req, reply) => {
+  app.post<{ Params: { version: string; session: string }; Querystring: Record<string, string | undefined> }>('/:version/:session', async (req, reply) => {
+    // Ocultar un comentario: Instagram con ?hide=true; Facebook con is_hidden en el cuerpo.
+    const comment = comments.get(req.params.session);
+    if (comment) {
+      if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+      const body = (req.body && !Buffer.isBuffer(req.body) ? req.body : {}) as { is_hidden?: unknown };
+      const hide = comment.channel === 'instagram' ? req.query.hide : typeof body.is_hidden === 'boolean' ? String(body.is_hidden) : undefined;
+      if (hide !== 'true' && hide !== 'false') return reply.code(400).send({ error: { code: 100, message: 'Falta hide / is_hidden' } });
+      comment.hidden = hide === 'true';
+      return { success: true };
+    }
     const session = uploadSessions.get(req.params.session);
     if (!session) return reply.code(404).send({ error: { code: 100, message: 'Sesión de subida desconocida' } });
     if (!/^OAuth \S+$/.test(String(req.headers.authorization ?? ''))) return reply.code(401).send({ error: { code: 190, message: 'Falta el token (OAuth)' } });
@@ -1051,13 +1390,53 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
         name: z.string().trim().min(1).max(60),
         text: z.string().trim().min(1).max(2200),
         mediaType: z.enum(['FEED', 'REELS']).default('FEED'),
+        channel: z.enum(['instagram', 'messenger']).default('instagram'),
       })
       .safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: { code: 'invalid_input', message: 'Datos inválidos' } });
-    const { from, name, text, mediaType } = parsed.data;
-    rememberMetaUser(from, { channel: 'instagram', name });
-    const commentId = `179${Date.now()}${++seq}`;
-    comments.set(commentId, { from, replied: false });
+    const { from, name, text, mediaType, channel } = parsed.data;
+    rememberMetaUser(from, { channel, name });
+    const commentId = channel === 'instagram' ? `179${Date.now()}${++seq}` : `${pageId}_${Date.now()}${++seq}`;
+    comments.set(commentId, { from, replied: false, channel });
+    // Facebook: campo "feed" de la página (from{id,name}, post_id, comment_id, message…).
+    if (channel === 'messenger') {
+      const postId = `${pageId}_900000000000001`;
+      let fbStatus: number;
+      try {
+        fbStatus = await postWebhook(
+          {
+            object: 'page',
+            entry: [
+              {
+                id: pageId,
+                time: Math.floor(Date.now() / 1000),
+                changes: [
+                  {
+                    field: 'feed',
+                    value: {
+                      from: { id: from, name },
+                      post: { status_type: 'added_photos', is_published: true, id: postId },
+                      message: text,
+                      post_id: postId,
+                      comment_id: commentId,
+                      created_time: Math.floor(Date.now() / 1000),
+                      item: 'comment',
+                      parent_id: postId,
+                      verb: 'add',
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          'messenger',
+        );
+      } catch {
+        return reply.code(502).send({ error: { code: 'gateway_unreachable', message: `No se pudo conectar con el gateway en ${deps.gatewayUrl}` } });
+      }
+      if (fbStatus !== 200) return reply.code(502).send({ error: { code: 'gateway_rejected', message: `El gateway respondió ${fbStatus}` } });
+      return { ok: true, commentId };
+    }
     // "Ana Pérez" → "ana.perez": primero se quitan las tildes, después lo que no es letra o número.
     const username =
       name
@@ -1112,6 +1491,23 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     return { access_token: `SIM-TOKEN-${Date.now()}`, token_type: 'bearer' };
   });
 
+  /** Respuesta pública a un comentario: Instagram /{id}/replies?message=; Facebook /{id}/comments. */
+  const publicReply = (kind: 'instagram' | 'messenger') =>
+    async (req: import('fastify').FastifyRequest<{ Params: { version: string; id: string }; Querystring: Record<string, string | undefined> }>, reply: import('fastify').FastifyReply) => {
+      if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+      const comment = comments.get(req.params.id);
+      if (!comment || comment.channel !== kind) return reply.code(400).send({ error: { code: 100, message: 'Comentario desconocido' } });
+      if (comment.hidden && kind === 'instagram') return reply.code(400).send({ error: { code: 100, message: 'No se puede responder a un comentario oculto' } });
+      const text = kind === 'instagram' ? req.query.message : (req.body as { message?: string } | undefined)?.message;
+      if (!text?.trim()) return reply.code(400).send({ error: { code: 100, message: 'Falta el mensaje' } });
+      comment.publicReplies = (comment.publicReplies ?? 0) + 1;
+      const note: BotMessage = { id: `reply-${Date.now()}${++seq}`, to: comment.from, text: `La tienda respondió tu comentario: «${text.trim()}»`, channel: kind, note: true, at: new Date().toISOString() };
+      bus.emit('bot', note);
+      return { id: `${req.params.id}_r${comment.publicReplies}` };
+    };
+  app.post<{ Params: { version: string; id: string }; Querystring: Record<string, string | undefined> }>('/:version/:id/replies', publicReply('instagram'));
+  app.post<{ Params: { version: string; id: string }; Querystring: Record<string, string | undefined> }>('/:version/:id/comments', publicReply('messenger'));
+
   /** Páginas que administra quien inició sesión: la página simulada con su Instagram. */
   app.get<{ Params: { version: string } }>('/:version/me/accounts', async (req, reply) => {
     if (badVersion(req.params.version) || !bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
@@ -1122,8 +1518,13 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
 
   /** Preguntas al abrir el chat (messenger_profile), por plataforma; como Meta, hasta 4. */
   const iceBreakers = new Map<string, { question: string; payload: string }[]>();
+  /** Pantalla de bienvenida de Messenger: botón Empezar, saludo y menú fijo. */
+  const welcome: { get_started?: { payload: string }; greeting?: { locale: string; text: string }[]; persistent_menu?: unknown[] } = {};
   app.get<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/me/messenger_profile', async (req, reply) => {
     if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    if (req.query.fields && /get_started|greeting|persistent_menu/.test(req.query.fields)) {
+      return { data: Object.keys(welcome).length ? [{ ...welcome }] : [] };
+    }
     const platform = req.query.platform === 'instagram' ? 'instagram' : 'messenger';
     const items = iceBreakers.get(platform) ?? [];
     if (!items.length) return { data: [] };
@@ -1133,6 +1534,29 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
   });
   app.post<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/me/messenger_profile', async (req, reply) => {
     if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    const w = z
+      .object({
+        get_started: z.object({ payload: z.string().min(1).max(1000) }).optional(),
+        greeting: z.array(z.object({ locale: z.string(), text: z.string().min(1).max(160) })).optional(),
+        persistent_menu: z
+          .array(
+            z.object({
+              locale: z.string(),
+              composer_input_disabled: z.boolean().optional(),
+              call_to_actions: z.array(z.object({ type: z.enum(['postback', 'web_url']), title: z.string().min(1).max(30), payload: z.string().max(1000).optional() })).max(20),
+            }),
+          )
+          .optional(),
+      })
+      .strict()
+      .safeParse(req.body);
+    if (w.success && Object.keys(w.data).length) {
+      if (w.data.greeting && !w.data.greeting.some((g) => g.locale === 'default')) return reply.code(400).send({ error: { code: 100, message: 'Falta el saludo "default"' } });
+      // Como Meta: el menú necesita el botón Empezar.
+      if (w.data.persistent_menu && !(w.data.get_started ?? welcome.get_started)) return reply.code(400).send({ error: { code: 100, message: 'El menú necesita el botón Empezar' } });
+      Object.assign(welcome, w.data);
+      return { result: 'success' };
+    }
     const parsed = z
       .object({
         ice_breakers: z
@@ -1150,8 +1574,25 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
   });
   app.delete<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/me/messenger_profile', async (req, reply) => {
     if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    const fields = (req.body as { fields?: unknown } | undefined)?.fields;
+    if (Array.isArray(fields) && fields.some((f) => f === 'get_started' || f === 'greeting' || f === 'persistent_menu')) {
+      if (fields.includes('get_started') && welcome.persistent_menu && !fields.includes('persistent_menu')) {
+        return reply.code(400).send({ error: { code: 100, message: 'Primero hay que quitar el menú' } });
+      }
+      for (const f of fields) delete welcome[f as keyof typeof welcome];
+      return { result: 'success' };
+    }
     iceBreakers.delete(req.query.platform === 'instagram' ? 'instagram' : 'messenger');
     return { result: 'success' };
+  });
+  /** Para el teléfono simulado: la bienvenida de Messenger. */
+  app.get('/api/welcome', async () => {
+    const menu = (welcome.persistent_menu?.[0] as { call_to_actions?: { title: string; payload?: string }[] } | undefined)?.call_to_actions ?? [];
+    return {
+      getStarted: welcome.get_started?.payload ?? null,
+      greeting: welcome.greeting?.find((g) => g.locale === 'default')?.text ?? null,
+      menu: menu.map((m) => ({ title: m.title, payload: m.payload ?? m.title })),
+    };
   });
   /** Para el teléfono simulado: las preguntas al abrir el chat de cada plataforma. */
   app.get<{ Querystring: { channel?: string } }>('/api/ice-breakers', async (req) => ({

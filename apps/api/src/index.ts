@@ -31,6 +31,12 @@ const env = z
     META_PAGES_CONFIG_ID: z.string().trim().optional(),
     // Página de prueba del simulador (la que conecta el panel en desarrollo).
     DEV_META_PAGE_ID: z.string().optional(),
+    // TikTok Business Messaging API (ver docs/tiktok.md).
+    TIKTOK_APP_ID: z.string().trim().optional(),
+    TIKTOK_APP_SECRET: z.string().trim().optional(),
+    TIKTOK_AUTH_URL: z.string().url().optional().or(z.literal('')),
+    TIKTOK_REDIRECT_URI: z.string().url().optional().or(z.literal('')),
+    TIKTOK_API_BASE_URL: z.string().url().optional().or(z.literal('')),
   })
   .parse(process.env);
 
@@ -55,6 +61,22 @@ function signupConfig() {
     ...(env.META_PAGES_CONFIG_ID ? { pagesConfigId: env.META_PAGES_CONFIG_ID } : {}),
     // Con el simulador, la página de prueba (la misma que usa el simulador por defecto).
     ...(local ? { simulatedPageId: env.DEV_META_PAGE_ID || '100000000000777' } : {}),
+  };
+}
+
+/** TikTok: con el simulador local (TIKTOK_API_BASE_URL en localhost) se conecta la cuenta de prueba. */
+function tiktokConfig() {
+  const local = env.TIKTOK_API_BASE_URL ? /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(env.TIKTOK_API_BASE_URL) : false;
+  if (!env.TIKTOK_APP_ID || !env.TIKTOK_APP_SECRET || !env.ENCRYPTION_MASTER_KEY) return undefined;
+  return {
+    appId: env.TIKTOK_APP_ID,
+    appSecret: env.TIKTOK_APP_SECRET,
+    masterKey: parseMasterKey(env.ENCRYPTION_MASTER_KEY),
+    ...(env.ENCRYPTION_MASTER_KEY_ID ? { masterKeyId: env.ENCRYPTION_MASTER_KEY_ID } : {}),
+    ...(env.TIKTOK_AUTH_URL ? { authUrl: env.TIKTOK_AUTH_URL } : {}),
+    ...(env.TIKTOK_REDIRECT_URI ? { redirectUri: env.TIKTOK_REDIRECT_URI } : {}),
+    ...(env.TIKTOK_API_BASE_URL ? { apiBaseUrl: env.TIKTOK_API_BASE_URL } : {}),
+    ...(local ? { simulated: true } : {}),
   };
 }
 
@@ -88,6 +110,7 @@ const app = buildApi({
     return { db, redis: cache, worker };
   },
   whatsappSignup: signupConfig(),
+  ...(tiktokConfig() ? { tiktok: tiktokConfig()! } : {}),
   ...(env.META_GRAPH_API_VERSION && env.ENCRYPTION_MASTER_KEY
     ? {
         graph: {

@@ -67,7 +67,9 @@ export type InboundOutcome =
       tenantId: string;
       contactId: string | null;
     }
-  | { result: 'status'; tenantId: string; updated: number }
+  | { result: 'status'; tenantId: string; updated: number; conversationId?: string }
+  /** De dónde llegó un cliente que ya había escrito (anuncio o enlace). */
+  | { result: 'referral'; tenantId: string; conversationId: string | null }
   /** Se editó o borró un mensaje ya guardado (por el cliente o por el negocio desde la app). */
   | { result: 'edited'; tenantId: string; conversationId: string | null }
   | { result: 'ignored'; reason: string }
@@ -101,11 +103,23 @@ export async function processInboundEvent(pool: Pool, webhookEventId: string): P
       const cm = event.comment;
       const inserted = await withTenant(pool, account.tenantId, (c) =>
         c.query<{ id: string }>(
-          `INSERT INTO social_comments (tenant_id, channel_account_id, external_comment_id, parent_comment_id, media_id, media_type, author_id, author_username, text, commented_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          `INSERT INTO social_comments (tenant_id, channel_account_id, external_comment_id, parent_comment_id, media_id, media_type, author_id, author_username, author_name, text, commented_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (channel_account_id, external_comment_id) DO NOTHING
            RETURNING id`,
-          [account.tenantId, account.channelAccountId, cm.id, cm.parentId ?? null, cm.mediaId ?? null, cm.mediaType ?? null, cm.author.id ?? null, cm.author.username ?? null, cm.text, event.occurredAt],
+          [
+            account.tenantId,
+            account.channelAccountId,
+            cm.id,
+            cm.parentId ?? null,
+            cm.mediaId ?? null,
+            cm.mediaType ?? null,
+            cm.author.id ?? null,
+            cm.author.username ?? null,
+            cm.author.name ?? null,
+            cm.text,
+            event.occurredAt,
+          ],
         ),
       );
       await finishWebhookEvent(pool, row.id, 'processed');
@@ -167,7 +181,11 @@ export async function processInboundEvent(pool: Pool, webhookEventId: string): P
       const outcome =
         event.kind === 'status'
           ? await applyStatus(client, account.tenantId, event)
-          : event.kind === 'echo'
+          : event.kind === 'read'
+            ? await applyRead(client, account.tenantId, account.channelAccountId, event)
+            : event.kind === 'referral'
+              ? await applyReferral(client, account.tenantId, account.channelAccountId, event)
+              : event.kind === 'echo'
             ? await storeAgentEcho(client, account.tenantId, account.channelAccountId, event)
             : event.kind === 'history'
               ? await storeHistory(client, account.tenantId, account.channelAccountId, event)
@@ -212,6 +230,68 @@ async function applyStatus(client: PoolClient, tenantId: string, event: ParsedEv
   return { result: 'status', tenantId, updated: rowCount ?? 0 };
 }
 
+/** Conversaciones abiertas de este cliente en esta cuenta (para el "leído" y el origen). */
+async function customerConversation(client: PoolClient, tenantId: string, channelAccountId: string, event: ParsedEvent): Promise<{ contactId: string; conversationId: string | null } | null> {
+  const userId = event.from?.externalUserId;
+  if (!userId) return null;
+  const row = (
+    await client.query<{ contact_id: string; conversation_id: string | null }>(
+      `SELECT ci.contact_id,
+              (SELECT c.id FROM conversations c WHERE c.channel_account_id = $3 AND c.contact_id = ci.contact_id AND c.status <> 'closed'
+                ORDER BY c.updated_at DESC LIMIT 1) AS conversation_id
+         FROM contact_identities ci
+        WHERE ci.tenant_id = $1 AND ci.channel = $2 AND (ci.external_user_id = $4 OR ($5::text IS NOT NULL AND ci.platform_user_id = $5))
+        LIMIT 1`,
+      [tenantId, event.channel, channelAccountId, userId, event.from?.userId ?? null],
+    )
+  ).rows[0];
+  return row ? { contactId: row.contact_id, conversationId: row.conversation_id } : null;
+}
+
+/**
+ * El cliente leyó los mensajes: todo lo enviado hasta ese momento (o hasta el mensaje visto)
+ * queda "leído". Messenger y TikTok dicen hasta cuándo; Instagram, el último mensaje visto.
+ */
+async function applyRead(client: PoolClient, tenantId: string, channelAccountId: string, event: ParsedEvent): Promise<InboundOutcome> {
+  const found = await customerConversation(client, tenantId, channelAccountId, event);
+  if (!found?.conversationId || !event.read) return { result: 'status', tenantId, updated: 0 };
+  let upTo = event.read.upTo ? new Date(event.read.upTo) : null;
+  if (event.read.externalMessageId) {
+    const seen = (
+      await client.query<{ at: Date }>(
+        `SELECT o.updated_at AS at FROM outbound_messages o LEFT JOIN messages m ON m.id = o.message_id
+          WHERE o.conversation_id = $1 AND (o.external_message_id = $2 OR m.alt_external_ids @> ARRAY[$2::text])
+          LIMIT 1`,
+        [found.conversationId, event.read.externalMessageId],
+      )
+    ).rows[0];
+    if (seen) upTo = seen.at;
+  }
+  if (!upTo) return { result: 'status', tenantId, updated: 0 };
+  // Un segundo de margen: el momento que manda la plataforma y el nuestro no coinciden exacto.
+  const { rowCount } = await client.query(
+    `UPDATE outbound_messages SET status = 'read', updated_at = now()
+      WHERE conversation_id = $1 AND status IN ('sent', 'delivered') AND updated_at <= $2::timestamptz + interval '1 second'`,
+    [found.conversationId, upTo],
+  );
+  return { result: 'status', tenantId, updated: rowCount ?? 0, conversationId: found.conversationId };
+}
+
+/**
+ * Un cliente que ya había escrito volvió por un anuncio o un enlace. Se guarda en el contacto (la
+ * próxima conversación lo toma) y, si tiene una abierta, en ella. No despierta al bot.
+ */
+async function applyReferral(client: PoolClient, tenantId: string, channelAccountId: string, event: ParsedEvent): Promise<InboundOutcome> {
+  if (!event.referral || !event.from) return { result: 'ignored', reason: 'referral_sin_datos' };
+  const contactId = (await customerConversation(client, tenantId, channelAccountId, event))?.contactId ?? (await upsertContact(client, tenantId, event.channel, event.from));
+  await client.query('UPDATE contacts SET last_referral = $2, last_referral_at = $3 WHERE id = $1', [contactId, JSON.stringify(event.referral), event.occurredAt]);
+  const open = await client.query<{ id: string }>(
+    `UPDATE conversations SET referral = $3 WHERE channel_account_id = $1 AND contact_id = $2 AND status <> 'closed' RETURNING id`,
+    [channelAccountId, contactId, JSON.stringify(event.referral)],
+  );
+  return { result: 'referral', tenantId, conversationId: open.rows[0]?.id ?? null };
+}
+
 async function storeMessage(
   client: PoolClient,
   tenantId: string,
@@ -223,6 +303,16 @@ async function storeMessage(
 
   const contactId = await upsertContact(client, tenantId, event.channel, from);
   const conversationId = await openConversation(client, tenantId, channelAccountId, contactId);
+  // De dónde llegó: el del mensaje (anuncio) o, si no trae, el último aviso del contacto en las
+  // últimas 24 h. Solo se fija una vez por conversación.
+  if (event.referral) {
+    await client.query('UPDATE contacts SET last_referral = $2, last_referral_at = $3 WHERE id = $1', [contactId, JSON.stringify(event.referral), event.occurredAt]);
+  }
+  await client.query(
+    `UPDATE conversations c SET referral = COALESCE($2::jsonb, (SELECT ct.last_referral FROM contacts ct WHERE ct.id = c.contact_id AND ct.last_referral_at > now() - interval '24 hours'))
+      WHERE c.id = $1 AND c.referral IS NULL`,
+    [conversationId, event.referral ? JSON.stringify(event.referral) : null],
+  );
 
   const type =
     event.story?.kind === 'mention'
@@ -272,7 +362,7 @@ async function storeMessage(
             updated_at = now()
       WHERE id = $1
       RETURNING mode`,
-    [conversationId, occurredAt, windowExpiresAt(occurredAt)],
+    [conversationId, occurredAt, windowExpiresAt(occurredAt, event.channel)],
   );
 
   return { result: 'message', tenantId, conversationId, messageId, duplicate, mode: updated.rows[0]!.mode, resumed };

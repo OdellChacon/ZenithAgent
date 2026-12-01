@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Channel, MediaRef, MediaType, ParsedEvent } from '@zenith/core';
+import type { Channel, MediaRef, MediaType, ParsedEvent, Referral } from '@zenith/core';
 
 /**
  * Webhooks de Messenger (object "page") e Instagram (object "instagram"). Documentación de Meta
@@ -8,7 +8,53 @@ import type { Channel, MediaRef, MediaType, ParsedEvent } from '@zenith/core';
  * (Messenger), `delivery`, `read`, `postback`. Instagram marca con `is_deleted` el mensaje que
  * el cliente borró. Los clientes se identifican por PSID (Messenger) o IGSID (Instagram): no
  * hay teléfono.
+ *
+ * Revisado el 01/12/2026:
+ * - Messenger `message_reads`: `read.watermark` (todo lo enviado antes de ese momento se leyó).
+ *   Instagram `messaging_seen`: `read.mid` (el último mensaje visto).
+ * - `referral` (de dónde llegó): suelto (`messaging_referrals` / `messaging_referral`, cuando
+ *   un cliente que ya escribió vuelve por un enlace o un anuncio), dentro de `message` (el
+ *   primer mensaje desde un anuncio) o dentro de `postback` (botón Empezar desde un enlace).
+ *   source: ADS, SHORTLINK (m.me) o IGME-SOURCE-LINK (ig.me); ads_context_data trae el anuncio.
+ * - Comentarios de la página de Facebook: objeto "page", campo `feed` con item "comment" y
+ *   verb "add" (from{id,name}, post_id, comment_id, parent_id, message, created_time).
  */
+const referralSchema = z
+  .object({
+    ref: z.string().optional(),
+    source: z.string().optional(),
+    type: z.string().optional(),
+    ad_id: z.union([z.string(), z.number()]).transform(String).optional(),
+    ads_context_data: z
+      .object({
+        ad_title: z.string().optional(),
+        photo_url: z.string().optional(),
+        video_url: z.string().optional(),
+        post_id: z.union([z.string(), z.number()]).transform(String).optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+function toReferral(r: z.infer<typeof referralSchema> | undefined): Referral | undefined {
+  if (!r) return undefined;
+  const raw = (r.source ?? '').toUpperCase();
+  const source: Referral['source'] = raw === 'ADS' || r.ad_id ? 'ad' : raw.includes('SHORT') || raw.includes('IGME') || raw.includes('LINK') ? 'link' : 'other';
+  const ad = r.ads_context_data;
+  const out: Referral = { source };
+  const set = (k: Exclude<keyof Referral, 'source'>, v: string | undefined, max: number) => {
+    if (v) out[k] = v.slice(0, max);
+  };
+  set('ref', r.ref, 300);
+  set('adId', r.ad_id, 100);
+  set('adTitle', ad?.ad_title, 200);
+  set('photoUrl', ad?.photo_url ?? ad?.video_url, 1000);
+  set('postId', ad?.post_id, 100);
+  set('raw', r.source, 40);
+  return out;
+}
+
 const attachmentSchema = z
   .object({
     type: z.string(),
@@ -35,6 +81,7 @@ const messagingSchema = z
           .object({ mid: z.string().optional(), story: z.object({ url: z.string().optional(), id: z.string().optional() }).passthrough().optional() })
           .passthrough()
           .optional(),
+        referral: referralSchema.optional(),
       })
       .passthrough()
       .optional(),
@@ -45,9 +92,22 @@ const messagingSchema = z
       .object({ mid: z.string().min(1), action: z.string().optional(), emoji: z.string().optional(), reaction: z.string().optional() })
       .passthrough()
       .optional(),
-    postback: z.object({ title: z.string().optional(), payload: z.string().optional(), mid: z.string().optional() }).passthrough().optional(),
+    postback: z
+      .object({ title: z.string().optional(), payload: z.string().optional(), mid: z.string().optional(), referral: referralSchema.optional() })
+      .passthrough()
+      .optional(),
+    read: z.object({ watermark: z.number().optional(), mid: z.string().optional() }).passthrough().optional(),
+    referral: referralSchema.optional(),
   })
   .passthrough();
+
+/**
+ * Botones propios (carrusel, menú de Messenger): el payload empieza con "msg:" y lleva el texto
+ * que cuenta como lo que escribió el cliente ("Me interesa: Porcelanato Roble").
+ */
+export const POSTBACK_TEXT_PREFIX = 'msg:';
+/** Payload del botón "Empezar" de Messenger. */
+export const GET_STARTED_PAYLOAD = 'EMPEZAR';
 
 export const metaMessagingWebhookSchema = z.object({
   object: z.enum(['page', 'instagram']),
@@ -71,7 +131,9 @@ export const metaMessagingWebhookSchema = z.object({
  */
 const commentValueSchema = z
   .object({
-    id: z.union([z.string(), z.number()]).transform(String),
+    // Con el inicio de sesión de Facebook llega `comment_id`; con el de Instagram, `id`.
+    id: z.union([z.string(), z.number()]).transform(String).optional(),
+    comment_id: z.union([z.string(), z.number()]).transform(String).optional(),
     text: z.string().optional(),
     parent_id: z.union([z.string(), z.number()]).transform(String).optional(),
     from: z.object({ id: z.union([z.string(), z.number()]).transform(String).optional(), username: z.string().optional() }).passthrough().optional(),
@@ -86,21 +148,64 @@ function toCommentEvent(accountId: string, time: number | undefined, value: unkn
   const parsed = commentValueSchema.safeParse(value);
   if (!parsed.success) return null;
   const v = parsed.data;
+  const id = v.comment_id ?? v.id;
+  if (!id) return null;
   // Los comentarios de la propia cuenta (el negocio contestando en público) no se atienden.
   if (v.from?.id && v.from.id === accountId) return null;
   return {
     channel: 'instagram',
     channelExternalAccountId: accountId,
-    externalEventId: `comment:${v.id}`,
+    externalEventId: `comment:${id}`,
     kind: 'comment',
     occurredAt: toIso(time ? (time > 1e12 ? time : time * 1000) : undefined),
     comment: {
-      id: v.id.slice(0, 100),
+      id: id.slice(0, 100),
       text: (v.text ?? '').slice(0, 2200),
       ...(v.parent_id ? { parentId: v.parent_id.slice(0, 100) } : {}),
       ...(v.media?.id ? { mediaId: v.media.id.slice(0, 100) } : {}),
       ...(v.media?.media_product_type ? { mediaType: v.media.media_product_type.slice(0, 40) } : {}),
       author: { ...(v.from?.id ? { id: v.from.id.slice(0, 100) } : {}), ...(v.from?.username ? { username: v.from.username.slice(0, 100) } : {}) },
+    },
+  };
+}
+
+/** Comentario en una publicación de la página de Facebook (campo `feed`). */
+const feedValueSchema = z
+  .object({
+    item: z.string(),
+    verb: z.string(),
+    comment_id: z.union([z.string(), z.number()]).transform(String).optional(),
+    post_id: z.union([z.string(), z.number()]).transform(String).optional(),
+    parent_id: z.union([z.string(), z.number()]).transform(String).optional(),
+    message: z.string().optional(),
+    created_time: z.union([z.string(), z.number()]).optional(),
+    from: z.object({ id: z.union([z.string(), z.number()]).transform(String).optional(), name: z.string().optional() }).passthrough().optional(),
+  })
+  .passthrough();
+
+function toFeedCommentEvent(pageId: string, value: unknown): ParsedEvent | null {
+  const parsed = feedValueSchema.safeParse(value);
+  if (!parsed.success) return null;
+  const v = parsed.data;
+  if (v.item !== 'comment' || v.verb !== 'add' || !v.comment_id) return null;
+  // La página contestando en su propia publicación no es un cliente.
+  if (v.from?.id && v.from.id === pageId) return null;
+  const created =
+    typeof v.created_time === 'number' ? (v.created_time > 1e12 ? v.created_time : v.created_time * 1000) : v.created_time ? Date.parse(v.created_time) : NaN;
+  return {
+    channel: 'messenger',
+    channelExternalAccountId: pageId,
+    externalEventId: `comment:${v.comment_id}`,
+    kind: 'comment',
+    occurredAt: toIso(Number.isFinite(created) ? created : undefined),
+    comment: {
+      id: v.comment_id.slice(0, 100),
+      text: (v.message ?? '').slice(0, 2200),
+      // En Facebook, un comentario de primer nivel trae la publicación como "padre".
+      ...(v.parent_id && v.parent_id !== v.post_id ? { parentId: v.parent_id.slice(0, 100) } : {}),
+      ...(v.post_id ? { mediaId: v.post_id.slice(0, 100) } : {}),
+      mediaType: 'FB_POST',
+      author: { ...(v.from?.id ? { id: v.from.id.slice(0, 100) } : {}), ...(v.from?.name ? { name: v.from.name.slice(0, 100) } : {}) },
     },
   };
 }
@@ -185,12 +290,47 @@ function toEvents(channel: Channel, accountId: string, raw: unknown): ParsedEven
     }));
   }
 
+  if (m.read) {
+    if (m.sender.id === accountId) return [];
+    const upTo = m.read.watermark !== undefined ? toIso(m.read.watermark) : undefined;
+    if (!upTo && !m.read.mid) return [];
+    return [
+      {
+        ...base,
+        kind: 'read',
+        externalEventId: `read:${m.sender.id}:${m.read.mid ?? m.read.watermark}`,
+        from: { externalUserId: m.sender.id },
+        read: { ...(upTo ? { upTo } : {}), ...(m.read.mid ? { externalMessageId: m.read.mid } : {}) },
+      },
+    ];
+  }
+
+  if (m.referral && !m.message && !m.postback) {
+    // Un cliente que ya había escrito volvió por un enlace o un anuncio.
+    const referral = toReferral(m.referral);
+    if (!referral || m.sender.id === accountId) return [];
+    return [{ ...base, kind: 'referral', externalEventId: `referral:${m.sender.id}:${m.timestamp ?? ''}`, from: { externalUserId: m.sender.id }, referral }];
+  }
+
   if (m.postback) {
-    // Botón tocado por el cliente: cuenta como lo que dice el botón.
-    const text = m.postback.title ?? m.postback.payload;
+    // Botón tocado por el cliente: cuenta como lo que dice el botón, o el texto del payload en
+    // los botones propios (carrusel, menú).
+    const payload = m.postback.payload ?? '';
+    const text = payload.startsWith(POSTBACK_TEXT_PREFIX) ? payload.slice(POSTBACK_TEXT_PREFIX.length).trim() : (m.postback.title ?? payload);
     if (!text) return [];
     const id = m.postback.mid ?? `postback:${m.sender.id}:${m.timestamp ?? ''}`;
-    return [{ ...base, kind: 'message', externalEventId: `msg:${id}`, externalMessageId: id, from: { externalUserId: m.sender.id }, text }];
+    const referral = toReferral(m.postback.referral);
+    return [
+      {
+        ...base,
+        kind: 'message',
+        externalEventId: `msg:${id}`,
+        externalMessageId: id,
+        from: { externalUserId: m.sender.id },
+        text: text.slice(0, 1000),
+        ...(referral ? { referral } : {}),
+      },
+    ];
   }
 
   const msg = m.message;
@@ -229,12 +369,14 @@ function toEvents(channel: Channel, accountId: string, raw: unknown): ParsedEven
     ];
   }
 
+  const referral = toReferral(msg.referral);
   const event: ParsedEvent = {
     ...base,
     kind: 'message',
     externalEventId: `msg:${msg.mid}`,
     externalMessageId: msg.mid,
     from: { externalUserId: m.sender.id },
+    ...(referral ? { referral } : {}),
     ...(msg.reply_to?.mid ? { replyTo: { externalMessageId: msg.reply_to.mid } } : {}),
     // Respuesta a una historia del negocio (Instagram).
     ...(msg.reply_to?.story
@@ -263,13 +405,15 @@ export function parseMetaMessagingWebhook(body: unknown): ParsedEvent[] {
   const events: ParsedEvent[] = [];
   for (const entry of envelope.data.entry) {
     for (const raw of entry.messaging ?? []) events.push(...toEvents(channel, entry.id, raw));
-    // Comentarios de Instagram (Messenger no: los de la página de Facebook no se atienden aún).
-    if (channel === 'instagram') {
-      for (const change of entry.changes ?? []) {
-        if (change.field !== 'comments') continue;
-        const event = toCommentEvent(entry.id, entry.time, change.value);
-        if (event) events.push(event);
-      }
+    // Comentarios: de Instagram (campo comments) y de la página de Facebook (campo feed).
+    for (const change of entry.changes ?? []) {
+      const event =
+        channel === 'instagram' && change.field === 'comments'
+          ? toCommentEvent(entry.id, entry.time, change.value)
+          : channel === 'messenger' && change.field === 'feed'
+            ? toFeedCommentEvent(entry.id, change.value)
+            : null;
+      if (event) events.push(event);
     }
   }
   return events;

@@ -24,6 +24,7 @@
   .label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 18px 0 7px; }
   .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: #f1f3f6; padding: 4px; border-radius: 11px; }
   .seg.two { grid-template-columns: repeat(2, 1fr); }
+  .seg.four { grid-template-columns: repeat(4, 1fr); }
   .seg button { border: 0; background: transparent; border-radius: 8px; padding: 7px 4px; font-size: 13px; cursor: pointer; color: var(--muted); }
   .seg button[aria-pressed="true"] { background: #fff; color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(16,24,40,.12); }
   .field { width: 100%; border: 1px solid var(--line); border-radius: 9px; padding: 8px 11px; font: inherit; font-size: 14px; }
@@ -282,6 +283,17 @@
   .ms.dark { --app-bg: #000; --ink-app: #e4e6eb; --muted-app: #b0b3b8; --sb-bg: #000; --sb-ink: #fff; --head-bg: #000; --head-ink: #e4e6eb; --head-sub: #b0b3b8; --head-line: #222;
              --chat-bg: #000; --in-bg: #303030; --in-ink: #e4e6eb; --link: #e4e6eb; --pill-bg: #3a3b3c; --composer-bg: #000; --input-bg: #303030; --placeholder: #b0b3b8;
              --warn-bg: #242526; --warn-ink: #b0b3b8; --gesture: rgba(255,255,255,.45); }
+  /* Carrusel de productos (Messenger e Instagram) y bienvenida de Messenger. */
+  .carousel { display: flex; gap: 8px; overflow-x: auto; max-width: 300px; padding-bottom: 4px; scroll-snap-type: x mandatory; }
+  .carousel .card { flex: 0 0 210px; scroll-snap-align: start; border-radius: 16px; overflow: hidden; background: var(--in-bg, #efefef); color: var(--in-ink, #111); display: flex; flex-direction: column; }
+  .carousel .card img { width: 100%; aspect-ratio: 1.91 / 1; object-fit: cover; display: block; }
+  .carousel .card-text { padding: 8px 10px; display: grid; gap: 2px; font-size: 13px; }
+  .carousel .card-text span { opacity: .7; font-size: 12px; }
+  .carousel .card button { border: 0; border-top: 1px solid rgba(127,127,127,.25); background: transparent; color: #0a7cff; font: inherit; font-size: 13px; font-weight: 600; padding: 8px; cursor: pointer; }
+  .carousel .card button:hover { background: rgba(127,127,127,.12); }
+  .welcome { display: grid; gap: 10px; justify-items: center; text-align: center; padding: 10px 24px; color: var(--muted-app, #65676b); font-size: 13px; }
+  .welcome p { margin: 0; }
+  .welcome button { border: 0; border-radius: 18px; background: #0a7cff; color: #fff; font: inherit; font-weight: 600; padding: 8px 22px; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -291,10 +303,11 @@
     <p>Escribe como si fueras un cliente. El mensaje pasa por el sistema real: gateway, colas, worker y base de datos.</p>
 
     <div class="label">Aplicación</div>
-    <div class="seg" role="group" aria-label="Aplicación">
+    <div class="seg four" role="group" aria-label="Aplicación">
       <button type="button" data-skin="wa">WhatsApp</button>
       <button type="button" data-skin="ig">Instagram</button>
       <button type="button" data-skin="ms">Messenger</button>
+      <button type="button" data-skin="tt">TikTok</button>
     </div>
 
     <div class="label">Tema</div>
@@ -313,14 +326,26 @@
       <input id="hide-number" type="checkbox"> Oculta su número (usa nombre de usuario, solo WhatsApp)
     </label>
 
+    <div class="label">Cómo llega el cliente</div>
+    <div class="seg" role="group" aria-label="Cómo llega el cliente">
+      <button type="button" data-ref="none">Escribe directo</button>
+      <button type="button" data-ref="ad" title="El próximo mensaje llega desde un anuncio de clic para enviar mensaje">Desde un anuncio</button>
+      <button type="button" data-ref="link" title="El próximo mensaje llega desde un enlace m.me / ig.me / TikTok.me con referencia">Desde un enlace</button>
+    </div>
+    <div class="meta-line" id="ref-line">Se aplica al próximo mensaje.</div>
+
     <div id="ig-tools" hidden>
-      <div class="label">Instagram</div>
+      <div class="label" id="tools-title">Instagram</div>
       <div class="row" style="flex-wrap:wrap;gap:6px">
-        <button type="button" class="ghost" data-ig="reply" title="El cliente responde a una historia de la tienda con lo que esté escrito en la caja">Responder a una historia</button>
-        <button type="button" class="ghost" data-ig="mention" title="El cliente menciona a la tienda en su historia">Mencionar en su historia</button>
+        <button type="button" class="ghost" data-ig="reply" data-only="ig" title="El cliente responde a una historia de la tienda con lo que esté escrito en la caja">Responder a una historia</button>
+        <button type="button" class="ghost" data-ig="mention" data-only="ig" title="El cliente menciona a la tienda en su historia">Mencionar en su historia</button>
         <button type="button" class="ghost" data-ig="comment" title="El cliente comenta una publicación de la tienda con lo que esté escrito en la caja">Comentar una publicación</button>
       </div>
       <div class="meta-line">Escribe en la caja del teléfono y toca un botón.</div>
+      <div id="ms-menu" hidden>
+        <div class="label">Menú de Messenger</div>
+        <div class="row" id="ms-menu-items" style="flex-wrap:wrap;gap:6px"></div>
+      </div>
     </div>
 
     <div class="label">Estado</div>
@@ -454,10 +479,12 @@
   const timeOf = (iso) => clock(new Date(iso));
 
   // ------------------------------------------------------------------ cabecera y redacción por app
+  /** TikTok se dibuja con la apariencia de Instagram (mensajes directos parecidos). */
+  const look = () => (state.skin === 'tt' ? 'ig' : state.skin);
   function renderChrome() {
-    const s = state.skin;
+    const s = look();
     $('screen').className = `screen ${s}${state.theme === 'dark' ? ' dark' : ''}`;
-    const sub = s === 'wa' ? 'Cuenta de empresa' : s === 'ig' ? BUSINESS.handle : 'Activo(a) ahora';
+    const sub = state.skin === 'tt' ? '@' + BUSINESS.handle + ' · TikTok' : s === 'wa' ? 'Cuenta de empresa' : s === 'ig' ? BUSINESS.handle : 'Activo(a) ahora';
     const avatar = (size) => `<div class="avatar ${size}">${BUSINESS.initials}${s === 'ms' ? '<span class="online"></span>' : ''}</div>`;
     $('topbar').innerHTML = s === 'wa'
       ? `<span class="icon-btn">${svg('back')}</span>${avatar('md')}
@@ -520,7 +547,7 @@
 
   function renderChat() {
     const chat = $('chat');
-    const s = state.skin;
+    const s = look();
     const msgs = state.messages;
     let html = '';
 
@@ -590,6 +617,13 @@
               + `<span class="doc-dl" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
               + `</a>${caption}<div class="doc-foot">${stamp}</div></div></div>`;
           }
+        } else if (g.cards && g.cards.length) {
+          // Carrusel de productos: tarjetas con foto, nombre, detalle y botones.
+          const cards = g.cards.map((c, ci) => `<div class="card">${c.image ? `<img src="${escape(c.image)}" alt="${escape(c.title)}" loading="lazy">` : ''}`
+            + `<div class="card-text"><b>${escape(c.title)}</b>${c.subtitle ? `<span>${escape(c.subtitle)}</span>` : ''}</div>`
+            + c.buttons.map((b) => `<button type="button" data-card="${escape(b.payload)}" data-title="${escape(b.title)}">${escape(b.title)}</button>`).join('')
+            + `</div>`).join('');
+          html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="carousel">${cards}</div></div>`;
         } else if (g.buttons && g.buttons.length && side === 'in') {
           // Solo se puede tocar un botón una vez; después quedan como recuerdo.
           const quick = g.buttons.map((b) => `<button type="button" data-quick="${escape(b)}"${g.answered ? ' disabled' : ''} data-for="${escape(g.id)}">${escape(b)}</button>`).join('');
@@ -690,8 +724,55 @@
     document.querySelectorAll('[data-theme]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === state.theme)));
     $('number').textContent = '+' + state.number;
     if (document.activeElement !== $('name')) $('name').value = state.name;
-    $('ig-tools').hidden = state.skin !== 'ig';
+    $('ig-tools').hidden = state.skin !== 'ig' && state.skin !== 'ms';
+    $('tools-title').textContent = state.skin === 'ms' ? 'Facebook' : 'Instagram';
+    document.querySelectorAll('[data-only]').forEach((b) => { b.hidden = b.dataset.only !== state.skin; });
+    document.querySelectorAll('[data-ref]').forEach((b) => b.setAttribute('aria-pressed', String((state.nextRef || 'none') === b.dataset.ref)));
+    $('ref-line').textContent = state.nextRef === 'ad' ? 'El próximo mensaje llega desde el anuncio «Porcelanato en oferta».'
+      : state.nextRef === 'link' ? 'El próximo mensaje llega desde un enlace con la referencia «volante-tienda».'
+      : 'Se aplica al próximo mensaje.';
+    void renderMessengerMenu();
   }
+
+  /** Origen del próximo mensaje (anuncio o enlace); se usa una vez. */
+  function takeReferral() {
+    const r = state.nextRef === 'ad' ? { source: 'ad', adTitle: 'Porcelanato en oferta', ref: 'oferta-dic' }
+      : state.nextRef === 'link' ? { source: 'link', ref: 'volante-tienda' } : null;
+    if (r) { state.nextRef = 'none'; save(); renderPanel(); }
+    return r;
+  }
+  document.querySelectorAll('[data-ref]').forEach((b) => b.addEventListener('click', () => { state.nextRef = b.dataset.ref; save(); renderPanel(); }));
+
+  /** Messenger: el menú fijo de la página (si el negocio lo configuró). */
+  async function renderMessengerMenu() {
+    const box = $('ms-menu');
+    if (state.skin !== 'ms') { box.hidden = true; return; }
+    let w = null;
+    try { w = await (await fetch('/api/welcome')).json(); } catch { return; }
+    const items = (w && w.menu) || [];
+    box.hidden = !items.length;
+    $('ms-menu-items').innerHTML = items.map((m) => `<button type="button" class="ghost" data-menu="${escape(m.payload)}">${escape(m.title)}</button>`).join('');
+  }
+  $('ms-menu-items').addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('[data-menu]');
+    if (b) sendPayload(b.textContent, b.dataset.menu);
+  });
+
+  /** El cliente toca un botón con payload (tarjeta del carrusel, Empezar, menú). */
+  function sendPayload(title, payload) {
+    const msg = { id: 'c' + Date.now(), kind: 'customer', text: title, at: new Date().toISOString(), status: 'sending' };
+    const referral = takeReferral();
+    void deliver(msg, () => fetch('/api/send', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', text: title, payload, channel: channel(), ...(referral ? { referral } : {}) }),
+    }));
+  }
+  $('chat').addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('[data-card]');
+    if (b) sendPayload(b.dataset.title, b.dataset.card);
+    const start = e.target.closest && e.target.closest('[data-start]');
+    if (start) sendPayload('Empezar', start.dataset.start);
+  });
 
   // Instagram: responder a una historia, mencionar a la tienda o comentar una publicación.
   document.querySelectorAll('[data-ig]').forEach((btn) => btn.addEventListener('click', () => {
@@ -705,7 +786,7 @@
       input.value = ''; autosize(); toggleComposer();
       state.messages.push({ kind: 'system', text: `Comentaste en una publicación: «${text}»`, at: new Date().toISOString() });
       save(); renderChat();
-      void fetch('/api/sim/comment', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: state.number, name, text }) });
+      void fetch('/api/sim/comment', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: state.number, name, text, channel: channel() }) });
       return;
     }
     input.value = ''; autosize(); toggleComposer();
@@ -721,7 +802,23 @@
   async function renderIceBreakers() {
     const box = document.getElementById('ice-breakers');
     if (box) box.remove();
-    if (state.skin === 'wa' || state.messages.length) return;
+    const welcomeBox = document.getElementById('ms-welcome');
+    if (welcomeBox) welcomeBox.remove();
+    if (state.skin === 'wa' || state.skin === 'tt' || state.messages.length) return;
+    // Messenger: el saludo y el botón Empezar que configuró la página (antes del primer mensaje).
+    if (state.skin === 'ms') {
+      let w = null;
+      try { w = await (await fetch('/api/welcome')).json(); } catch { w = null; }
+      if (w && (w.greeting || w.getStarted) && !state.messages.length) {
+        const el = document.createElement('div');
+        el.id = 'ms-welcome';
+        el.className = 'welcome';
+        el.innerHTML = `${w.greeting ? `<p>${escape(w.greeting.replace(/\{\{user_first_name\}\}/g, (state.name || 'Cliente').split(' ')[0]))}</p>` : ''}`
+          + `${w.getStarted ? `<button type="button" data-start="${escape(w.getStarted)}">Empezar</button>` : ''}`;
+        $('chat').appendChild(el);
+        if (w.getStarted) return;
+      }
+    }
     let items = [];
     try { items = (await (await fetch('/api/ice-breakers?channel=' + channel())).json()).items || []; } catch { return; }
     if (!items.length || state.messages.length) return;
@@ -757,7 +854,7 @@
   }
 
   /** Canal real de cada apariencia. */
-  const channel = () => ({ wa: 'whatsapp', ig: 'instagram', ms: 'messenger' })[state.skin] || 'whatsapp';
+  const channel = () => ({ wa: 'whatsapp', ig: 'instagram', ms: 'messenger', tt: 'tiktok' })[state.skin] || 'whatsapp';
 
   function connect() {
     if (source) source.close();
@@ -774,9 +871,11 @@
         const m = JSON.parse(e.data);
         // Un mensaje de otro canal (el mismo número en otra apariencia) no se mezcla en este chat.
         if (m.channel && m.channel !== channel()) return;
+        // Aviso aparte del chat (la tienda respondió un comentario en público).
+        if (m.note) { state.messages.push({ kind: 'system', text: m.text, at: m.at }); save(); renderChat(); return; }
         // Al responder el bot, los mensajes anteriores del cliente ya llegaron.
         state.messages.forEach((x) => { if (x.kind === 'customer' && x.status === 'sent') x.status = 'delivered'; });
-        state.messages.push({ id: m.id, kind: 'bot', text: m.text, at: m.at, ...(m.image ? { image: m.image } : {}), ...(m.file ? { file: m.file } : {}), ...(m.buttons ? { buttons: m.buttons } : {}) });
+        state.messages.push({ id: m.id, kind: 'bot', text: m.text, at: m.at, ...(m.image ? { image: m.image } : {}), ...(m.file ? { file: m.file } : {}), ...(m.buttons ? { buttons: m.buttons } : {}), ...(m.cards ? { cards: m.cards } : {}) });
         save(); setBusy(-pending); renderChat();
       } catch { /* evento malformado: se ignora */ }
     };
@@ -818,9 +917,10 @@
     const quote = replying;
     replying = null; renderReplyBar();
     const msg = { id: 'c' + Date.now(), kind: 'customer', text, at: new Date().toISOString(), status: 'sending', ...(quote ? { quote } : {}) };
+    const referral = takeReferral();
     void deliver(msg, () => fetch('/api/send', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', text, channel: channel(), ...(quote ? { replyTo: quote.id } : {}) }),
+      body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', text, channel: channel(), ...(quote ? { replyTo: quote.id } : {}), ...(referral ? { referral } : {}) }),
     }));
   });
 
@@ -870,7 +970,7 @@
     form.append('channel', channel());
     if (caption) form.append('caption', caption);
     form.append('file', blob, 'foto.jpg');
-    void deliver(msg, () => fetch('/api/send-image', { method: 'POST', body: form }));
+    void deliver(msg, () => fetch(state.skin === 'tt' ? '/api/tiktok/send-image' : '/api/send-image', { method: 'POST', body: form }));
   });
 
   // ------------------------------------------------------------------ notas de voz
@@ -891,6 +991,9 @@
   let askingMic = false;
   async function startRecording() {
     if (recorder || askingMic) return;
+    if (state.skin === 'tt') {
+      state.messages.push({ kind: 'system', text: 'TikTok no permite mandar notas de voz a empresas por la API', at: new Date().toISOString() }); save(); renderChat(); return;
+    }
     if (!navigator.mediaDevices || !window.MediaRecorder) {
       state.messages.push({ kind: 'system', text: 'Este navegador no permite grabar audio', at: new Date().toISOString() }); save(); renderChat(); return;
     }

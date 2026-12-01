@@ -10,7 +10,7 @@ import { Header, SECTION_PATHS, type Section } from './Header';
 import { ChannelAlerts } from './ChannelAlerts';
 import { Channels } from './Channels';
 import { Catalogs } from './Catalogs';
-import { ComingSoon } from './ComingSoon';
+import { TikTokChannel } from './TikTokChannel';
 import { MetaChannel } from './MetaChannel';
 import { unlockAudioOnGesture } from './sounds';
 import { MessagesSquare } from 'lucide-react';
@@ -29,7 +29,9 @@ function parsePath(path: string): Route {
   if (contact) return { section: 'contacts', id: contact[1] ?? null };
   if (/^\/whatsapp\/?$/i.test(path)) return { section: 'channels', id: null };
   if (/^\/catalogos\/?$/i.test(path)) return { section: 'catalogs', id: null };
-  const soon = /^\/(facebook|instagram|tiktok)\/?$/i.exec(path);
+  // /tiktok/conectar: TikTok vuelve ahí después de autorizar la cuenta.
+  if (/^\/tiktok(\/conectar)?\/?$/i.test(path)) return { section: 'tiktok', id: null };
+  const soon = /^\/(facebook|instagram)\/?$/i.exec(path);
   if (soon) return { section: soon[1]!.toLowerCase() as Section, id: null };
   return { section: 'inbox', id: null };
 }
@@ -127,7 +129,7 @@ export function App() {
       {route.section === 'facebook' || route.section === 'instagram' ? (
         <MetaChannel key={route.section} which={route.section} tick={tick} onOpenConversation={open} />
       ) : route.section === 'tiktok' ? (
-        <ComingSoon key={route.section} which={route.section} />
+        <TikTokChannel tick={tick} />
       ) : route.section === 'channels' ? (
         <Channels tick={tick} />
       ) : route.section === 'catalogs' ? (

@@ -89,6 +89,18 @@ const messageSchema = z
     reaction: z.object({ message_id: z.string().min(1), emoji: z.string().optional() }).passthrough().optional(),
     // Respuesta citando un mensaje (id del citado). También llega en reenvíos, sin id.
     context: z.object({ id: z.string().optional(), from: z.string().optional() }).passthrough().optional(),
+    // Mensaje desde un anuncio "clic para WhatsApp" o una publicación: de dónde llegó el cliente.
+    referral: z
+      .object({
+        source_url: z.string().optional(),
+        source_id: z.string().optional(),
+        source_type: z.string().optional(),
+        headline: z.string().optional(),
+        image_url: z.string().optional(),
+        thumbnail_url: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
   })
   .passthrough();
 
@@ -306,6 +318,19 @@ function customerFrom(phone: string | undefined, userId: string | undefined, inf
   };
 }
 
+/** source_type: "ad" (anuncio) o "post" (publicación); source_id: id del anuncio o publicación. */
+function toWaReferral(r: NonNullable<WaMessage['referral']>): NonNullable<ParsedEvent['referral']> {
+  const type = (r.source_type ?? '').toLowerCase();
+  const out: NonNullable<ParsedEvent['referral']> = { source: type === 'ad' ? 'ad' : type === 'post' ? 'post' : 'other' };
+  if (r.source_id) out[type === 'ad' ? 'adId' : 'postId'] = r.source_id.slice(0, 100);
+  if (r.headline) out.adTitle = r.headline.slice(0, 200);
+  const photo = r.image_url ?? r.thumbnail_url;
+  if (photo) out.photoUrl = photo.slice(0, 1000);
+  if (r.source_url) out.ref = r.source_url.slice(0, 300);
+  if (r.source_type) out.raw = r.source_type.slice(0, 40);
+  return out;
+}
+
 function toMessageEvent(msg: WaMessage, phoneNumberId: string, info: ContactInfo | undefined): ParsedEvent {
   const from = customerFrom(msg.from, msg.from_user_id, info);
   const base: ParsedEvent = {
@@ -317,6 +342,7 @@ function toMessageEvent(msg: WaMessage, phoneNumberId: string, info: ContactInfo
     occurredAt: toIso(msg.timestamp),
     ...(from ? { from } : {}),
     ...(msg.context?.id ? { replyTo: { externalMessageId: msg.context.id } } : {}),
+    ...(msg.referral ? { referral: toWaReferral(msg.referral) } : {}),
   };
   if (!from) return { ...base, kind: 'unsupported', unsupportedType: 'sin_remitente' };
 

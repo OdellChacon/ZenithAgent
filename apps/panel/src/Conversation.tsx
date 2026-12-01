@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState, type DragEvent, type FormEvent, 
 import { AnimatePresence, motion } from 'motion/react';
 import { api, ApiError, CATALOG_DRAG_TYPE, CHANNEL_LABELS, REASON_LABELS, type Catalog, type ConversationDetail, type Me, type Message } from './api';
 import { CatalogShelf } from './Catalogs';
+import { referralText } from './Referrals';
 import { clock, remaining } from './time';
 import { TagEditor } from './tags';
 import { TemplateComposer } from './TemplateComposer';
@@ -184,6 +185,16 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
       )}
       {m.deletedAt ? (
         <p className="muted deleted">{m.direction === 'in' ? 'El cliente eliminó este mensaje' : 'Mensaje eliminado'}</p>
+      ) : m.carousel && m.carousel.length > 1 ? (
+        // Carrusel de productos (Messenger e Instagram): las tarjetas que vio el cliente.
+        <div className="msg-carousel" role="group" aria-label="Carrusel de productos">
+          {m.carousel.map((c) => (
+            <figure key={c.imageId}>
+              <img src={`/api/v1/product-images/${c.imageId}`} alt={c.title} loading="lazy" />
+              <figcaption>{c.title}</figcaption>
+            </figure>
+          ))}
+        </div>
       ) : m.type === 'image' && m.imageId ? (
         <figure>
           <img src={`/api/v1/product-images/${m.imageId}`} alt={m.body ?? 'Foto del producto'} loading="lazy" />
@@ -443,6 +454,11 @@ export function Conversation({
             <span className="muted small">
               {CHANNEL_LABELS[data.channel] ?? data.channel}
               {data.contact.phone ? ` · +${data.contact.phone}` : data.contact.username ? ` · @${data.contact.username}` : ''}
+              {data.referral && (
+                <span className="ref-chip" title={data.referral.prefilled ? `Mensaje del enlace: ${data.referral.prefilled}` : undefined}>
+                  {' · '}Llegó por: {referralText(data.referral)}
+                </span>
+              )}
             </span>
           </div>
         </div>
@@ -499,7 +515,7 @@ export function Conversation({
           <>
             <span>Ventana de {channelName} abierta: quedan <b>{windowLeft}</b> para responder con texto libre.</span>
             <span className="window-bar" aria-hidden="true">
-              <i style={{ width: `${Math.max(2, Math.min(100, ((new Date(data.window.expiresAt!).getTime() - Date.now()) / WINDOW_MS) * 100))}%` }} />
+              <i style={{ width: `${Math.max(2, Math.min(100, ((new Date(data.window.expiresAt!).getTime() - Date.now()) / (data.channel === 'tiktok' ? 2 * WINDOW_MS : WINDOW_MS)) * 100))}%` }} />
             </span>
           </>
         ) : data.window.state === 'HUMAN_AGENT_ONLY' ? (

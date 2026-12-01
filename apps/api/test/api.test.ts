@@ -811,7 +811,12 @@ describe.skipIf(!hasDb)('API del panel', () => {
     expect((await settings(ana, { autoReply: true, replyText: 'Hola' })).statusCode).toBe(403);
     expect((await settings(admin, { autoReply: true, replyText: '  ' })).statusCode).toBe(400);
     expect((await settings(admin, { autoReply: true, replyText: '¡Hola! Te escribimos por privado.' })).statusCode).toBe(200);
-    expect((await app.inject({ method: 'GET', url: '/api/v1/comments', headers: headers(ana) })).json().settings).toEqual({ autoReply: true, replyText: '¡Hola! Te escribimos por privado.' });
+    expect((await app.inject({ method: 'GET', url: '/api/v1/comments', headers: headers(ana) })).json().settings).toEqual({
+      autoReply: true,
+      replyText: '¡Hola! Te escribimos por privado.',
+      publicReply: false,
+      publicReplyText: '¡Gracias por tu comentario! Te escribimos por mensaje privado 😊',
+    });
     // Otro negocio no ve estos comentarios.
     expect((await app.inject({ method: 'GET', url: '/api/v1/comments', headers: headers((await login(users.ajeno.email)).cookie) })).json().items).toEqual([]);
     await owner.query(`DELETE FROM channel_accounts WHERE external_account_id IN ('5550001', '17841500001')`);

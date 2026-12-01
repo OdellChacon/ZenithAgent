@@ -11,6 +11,7 @@ import {
   WHATSAPP_VIDEO_MIME_TYPES,
 } from '@zenith/channel-whatsapp';
 import { downloadCustomerMedia, META_MAX_IMAGE_BYTES, type CustomerMediaAccess } from '@zenith/channel-meta';
+import { downloadTikTokMedia } from '@zenith/channel-tiktok';
 import type { HistoryMessage, ModelImage } from '@zenith/brain';
 
 /** Lo necesario para bajar los archivos que manda el cliente. */
@@ -18,6 +19,8 @@ export interface CustomerMediaDeps {
   masterKey: Buffer;
   graphApiVersion: string;
   graphBaseUrl?: string;
+  /** API de TikTok (por defecto la real; en local, el simulador). */
+  tiktokApiBaseUrl?: string;
   fetch?: typeof fetch;
   log?: (msg: string, data: Record<string, unknown>) => void;
   /** Ruta de ffmpeg para sacar un cuadro de los videos (por defecto, el del PATH). */
@@ -30,12 +33,51 @@ export interface PendingImage extends HistoryMessage {
   /** Messenger e Instagram: url del archivo en el CDN de Meta. */
   mediaUrl?: string | null;
   mimeType?: string | null;
+  /** TikTok: para pedir el archivo hace falta el id del mensaje. */
+  externalMessageId?: string | null;
 }
 
 export interface ChannelAccountCreds {
   channel: string;
   channelAccountId: string;
   credentialsEnc: Buffer | null;
+  /** TikTok: cuenta del negocio (business_id) y conversación del cliente. */
+  externalAccountId?: string;
+  recipient?: string;
+}
+
+/**
+ * TikTok: el archivo se pide con la cuenta, la conversación y el mensaje (la url que devuelve
+ * dura 24 h). Si algo falta o falla, se omite como en los otros canales.
+ */
+async function loadTikTokImages(deps: CustomerMediaDeps, account: ChannelAccountCreds, pending: PendingImage[], out: Map<string, ModelImage>) {
+  if (!account.credentialsEnc || !account.externalAccountId || !account.recipient) return;
+  let accessToken: string | undefined;
+  try {
+    accessToken = (JSON.parse(decryptCredentials(account.credentialsEnc, deps.masterKey, account.channelAccountId)) as { accessToken?: string }).accessToken;
+  } catch {
+    deps.log?.('no se pudieron leer las credenciales para bajar archivos', { channelAccountId: account.channelAccountId });
+  }
+  if (!accessToken) return;
+  const config = {
+    businessId: account.externalAccountId,
+    accessToken,
+    ...(deps.tiktokApiBaseUrl ? { apiBaseUrl: deps.tiktokApiBaseUrl } : {}),
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+  };
+  await Promise.all(
+    pending.map(async (m) => {
+      if (!m.externalMediaId || !m.externalMessageId || (m.type !== 'image' && m.type !== 'video')) return;
+      try {
+        const file = await downloadTikTokMedia(config, { conversationId: account.recipient!, messageId: m.externalMessageId, mediaId: m.externalMediaId, type: m.type });
+        const still = m.type === 'video' ? await videoFrame(file.data, deps.ffmpegPath) : file.data;
+        const image = still ? await toModelImage(still) : null;
+        if (image) out.set(m.id, image);
+      } catch (err) {
+        deps.log?.('no se pudo bajar un archivo del cliente', { messageId: m.id, type: m.type, error: (err as Error).message });
+      }
+    }),
+  );
 }
 
 /** Lado mayor de la foto que ve el modelo: suficiente para reconocer el diseño. */
@@ -139,6 +181,10 @@ export async function loadCustomerImages(
 ): Promise<Map<string, ModelImage>> {
   const out = new Map<string, ModelImage>();
   if (!pending.length) return out;
+  if (account.channel === 'tiktok') {
+    await loadTikTokImages(deps, account, pending, out);
+    return out;
+  }
   const access = mediaAccess(deps, account);
   if (!access) return out;
 

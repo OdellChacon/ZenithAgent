@@ -1,8 +1,9 @@
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
 import { timingSafeEqual } from 'node:crypto';
-import type { ParsedEvent } from '@zenith/core';
+import { verifyProductImageUrl, type ParsedEvent } from '@zenith/core';
 import { parseWhatsAppWebhook, verifyMetaSignature, WhatsAppPayloadError } from '@zenith/channel-whatsapp';
 import { MetaPayloadError, parseMetaMessagingWebhook } from '@zenith/channel-meta';
+import { parseTikTokWebhook, TikTokPayloadError, verifyTikTokSignature } from '@zenith/channel-tiktok';
 
 /** Cada producto de Meta tiene su URL de webhook; Messenger e Instagram comparten el formato. */
 const PARSERS = {
@@ -14,6 +15,11 @@ const PARSERS = {
 export interface GatewayDeps {
   metaAppSecret: string;
   metaVerifyToken: string;
+  /** Secreto de la app de TikTok (firma de sus webhooks). Sin él, /webhooks/tiktok no recibe nada. */
+  tiktokAppSecret?: string;
+  /** Fotos del carrusel por url firmada (ver productImageUrl). Sin secreto, la ruta no existe. */
+  mediaUrlSecret?: string;
+  loadProductImage?(tenantId: string, imageId: string): Promise<{ data: Buffer; mimeType: string } | null>;
   /** Guarda el evento si es nuevo y devuelve su id; `null` si ya existía. */
   saveEvent(event: ParsedEvent, payload: unknown): Promise<string | null>;
   enqueue(webhookEventId: string): Promise<void>;
@@ -117,6 +123,64 @@ export function buildGateway(deps: GatewayDeps, opts: FastifyServerOptions = {})
 
     req.log.info({ events: events.length, stored }, `Webhook de ${parser.label} recibido`);
     return reply.code(200).send({ ok: true });
+  });
+
+  /** Guarda y encola los eventos; devuelve cuántos eran nuevos. */
+  const store = async (log: import('fastify').FastifyBaseLogger, events: ParsedEvent[], payload: unknown) => {
+    let stored = 0;
+    for (const event of events) {
+      const id = await deps.saveEvent(event, payload);
+      if (!id) continue;
+      stored++;
+      try {
+        await deps.enqueue(id);
+      } catch (err) {
+        log.error({ err, webhookEventId: id }, 'No se pudo encolar; lo recupera el barrido del worker');
+      }
+    }
+    return stored;
+  };
+
+  // TikTok Business Messaging: firma en TikTok-Signature (t=…,s=…), HMAC-SHA256 con el secreto de la app.
+  app.post('/webhooks/tiktok', async (req, reply) => {
+    const raw = req.body;
+    if (!Buffer.isBuffer(raw)) return reply.code(415).send({ error: { code: 'unsupported_media_type', message: 'Se espera application/json' } });
+    const signature = req.headers['tiktok-signature'];
+    if (!deps.tiktokAppSecret || !verifyTikTokSignature(raw, typeof signature === 'string' ? signature : undefined, deps.tiktokAppSecret)) {
+      req.log.warn('Webhook de TikTok con firma inválida');
+      return reply.code(401).send({ error: { code: 'invalid_signature', message: 'Firma inválida' } });
+    }
+    let payload: unknown;
+    let events: ParsedEvent[];
+    try {
+      payload = JSON.parse(raw.toString('utf8'));
+      events = parseTikTokWebhook(payload);
+    } catch (err) {
+      if (err instanceof SyntaxError || err instanceof TikTokPayloadError) {
+        req.log.warn({ err: err.message }, 'Webhook de TikTok con cuerpo inválido');
+        return reply.code(400).send({ error: { code: 'invalid_payload', message: 'Cuerpo inválido' } });
+      }
+      throw err;
+    }
+    const stored = await store(req.log, events, payload);
+    req.log.info({ events: events.length, stored }, 'Webhook de TikTok recibido');
+    return reply.code(200).send({ ok: true });
+  });
+
+  // Fotos del catálogo para el carrusel de Messenger e Instagram: Meta las pide por url.
+  app.get<{ Params: { tenantId: string; imageId: string; exp: string; file: string } }>('/media/p/:tenantId/:imageId/:exp/:file', async (req, reply) => {
+    const { tenantId, imageId, exp, file } = req.params;
+    const sig = file.endsWith('.jpg') ? file.slice(0, -4) : '';
+    if (!deps.mediaUrlSecret || !deps.loadProductImage || !verifyProductImageUrl(deps.mediaUrlSecret, tenantId, imageId, exp, sig)) {
+      return reply.code(404).send({ error: { code: 'not_found', message: 'No encontrado' } });
+    }
+    const image = await deps.loadProductImage(tenantId, imageId);
+    if (!image) return reply.code(404).send({ error: { code: 'not_found', message: 'No encontrado' } });
+    return reply
+      .header('content-type', image.mimeType)
+      .header('cache-control', 'public, max-age=86400, immutable')
+      .header('x-content-type-options', 'nosniff')
+      .send(image.data);
   });
 
   return app;

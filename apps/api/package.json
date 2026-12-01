@@ -11,6 +11,7 @@
     "@fastify/multipart": "^9.4.0",
     "@fastify/static": "^10.1.12",
     "@zenith/channel-meta": "*",
+    "@zenith/channel-tiktok": "*",
     "@zenith/channel-whatsapp": "*",
     "@zenith/core": "*",
     "@zenith/db": "*",

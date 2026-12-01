@@ -11,6 +11,8 @@ const env = z
     SIMULATOR_GATEWAY_URL: z.string().url().default('http://127.0.0.1:3000'),
     DEV_MESSENGER_PAGE_ID: z.string().regex(/^\d+$/).optional().or(z.literal('')),
     DEV_INSTAGRAM_ID: z.string().regex(/^\d+$/).optional().or(z.literal('')),
+    // TikTok: el mismo secreto que usa el gateway para verificar la firma.
+    TIKTOK_APP_SECRET: z.string().optional(),
   })
   .parse(process.env);
 
@@ -28,6 +30,7 @@ const app = buildSimulator({
   phoneNumberId: env.DEV_WHATSAPP_PHONE_NUMBER_ID,
   ...(env.DEV_MESSENGER_PAGE_ID ? { pageId: env.DEV_MESSENGER_PAGE_ID } : {}),
   ...(env.DEV_INSTAGRAM_ID ? { instagramId: env.DEV_INSTAGRAM_ID } : {}),
+  ...(env.TIKTOK_APP_SECRET ? { tiktokAppSecret: env.TIKTOK_APP_SECRET } : {}),
   templates,
 });
 

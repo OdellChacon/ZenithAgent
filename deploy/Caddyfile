@@ -1,5 +1,6 @@
 # https automático con Let's Encrypt para el dominio del bot (DOMAIN en .env.production).
-# - /webhooks/*  → gateway (Meta manda aquí los mensajes de WhatsApp, Messenger e Instagram)
+# - /webhooks/*  → gateway (Meta y TikTok mandan aquí los mensajes)
+# - /media/p/*   → gateway (fotos del carrusel por url firmada: Meta las descarga al enviar)
 # - todo lo demás → API, que sirve el panel y /api/v1 (incluidos los eventos en vivo por SSE)
 {
 	email {$ACME_EMAIL}
@@ -8,7 +9,7 @@
 {$DOMAIN} {
 	encode zstd gzip
 
-	@webhooks path /webhooks/*
+	@webhooks path /webhooks/* /media/p/*
 	handle @webhooks {
 		reverse_proxy gateway:3000
 	}

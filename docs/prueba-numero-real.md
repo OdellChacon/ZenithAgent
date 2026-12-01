@@ -64,8 +64,26 @@ detalle está en `zc logs worker` y en el panel (mensaje con "No se envió").
 | M8 | El cliente responde a una historia de la tienda y, aparte, la menciona en su historia | Ambos llegan a la bandeja con la etiqueta de la historia y "Ver historia"; el bot contesta a la respuesta y agradece la mención. |
 | M9 | El cliente comenta una publicación o un reel | El comentario aparece en Instagram → Comentarios. Un asesor lo contesta por privado (una sola vez) y la conversación sigue en la bandeja si el cliente responde. Con la respuesta automática activada, la manda el bot. **Confirmar aquí la forma del aviso de comentarios**: es lo único que no se pudo comprobar con la documentación. |
 | M10 | Se cargan 2 o 3 preguntas al abrir el chat (Instagram → la cuenta) | Al abrir un chat nuevo desde el teléfono se ven como botones; al tocar una, el bot la responde. |
+| M11 | El cliente pide ver varios productos por Messenger y por Instagram (en el teléfono, no en la web) | Llega un carrusel con las fotos, el nombre y los botones «Me interesa» y «Ver parecidos»; al tocar uno, el bot sigue con ese producto. En el panel se ve el carrusel. Si no sale, revisar `PUBLIC_BASE_URL` y `MEDIA_URL_SECRET`. |
+| M12 | El cliente lee la respuesta del bot | En el panel, las palomitas pasan a azules ("leído") en Messenger y en Instagram. |
+| M13 | Un administrador configura la bienvenida (Facebook → la página: saludo, botón Empezar y menú) y alguien abre el chat de la página por primera vez | Ve el saludo con su nombre y el botón Empezar; el menú aparece en el chat; al tocar una opción del menú, el bot la recibe como texto. **Confirmar aquí el largo máximo del saludo** (se usan 160 caracteres). |
+| M14 | Alguien comenta una publicación de la página de Facebook | Aparece en Facebook → Comentarios con su nombre. Se contesta por privado y en público (debajo del comentario) y se puede ocultar. Con la respuesta automática (y la pública) activadas, lo hace el bot. |
+| M15 | El cliente entra por un anuncio de clic para enviar mensaje y, otro, por un enlace m.me/ig.me con `?ref=` | En la conversación se ve "Llegó por: Anuncio «…»" o el enlace; en la sección del canal, "De dónde llegan los clientes" los cuenta. |
 
-## 3. Cierre
+## 3. TikTok
+
+Con los trámites de [tiktok.md](tiktok.md) hechos y la cuenta conectada desde el panel.
+
+| # | Prueba | Qué debe pasar |
+|---|---|---|
+| T1 | El cliente le escribe a la cuenta de TikTok y pide fotos | El bot contesta en un solo mensaje, con hasta 3 fotos; el cliente ve "visto" y "escribiendo…". En el panel, palomitas azules cuando lo lee. |
+| T2 | El bot hace una pregunta con pocas respuestas | Llega una tarjeta con hasta 3 botones; al tocar uno, el bot sigue. |
+| T3 | El cliente entra desde un enlace TikTok.me con `ref` | La conversación muestra "Llegó por: Enlace (…)". |
+| T4 | Alguien contesta desde la app de TikTok | El bot se calla en ese chat. |
+| T5 | ⏱ Al día siguiente | La cuenta sigue "Funcionando" (el acceso se renovó solo). |
+| T6 | El asesor intenta mandar un PDF | El panel muestra que no se pudo: TikTok solo acepta fotos. |
+
+## 4. Cierre
 
 - Borrar los datos del cliente de prueba desde Contactos → su ficha → "Borrar datos" (con un
   usuario dueño o administrador). Su conversación desaparece del panel; si vuelve a escribir,

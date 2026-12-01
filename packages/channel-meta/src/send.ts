@@ -247,6 +247,41 @@ export async function sendMetaAttachment(
   return sendParts(config, to, messages, opts);
 }
 
+/**
+ * Carrusel de productos (plantilla genérica de Messenger e Instagram, documentación de Meta
+ * revisada el 01/12/2026): hasta 10 tarjetas con título y subtítulo de hasta 80 caracteres, foto
+ * (url pública; Meta la recorta a 1,91:1) y hasta 3 botones (postback o web_url). Instagram no lo
+ * muestra en la versión web.
+ */
+export const META_CAROUSEL = { maxElements: 10, title: 80, subtitle: 80, maxButtons: 3, buttonTitle: 20 };
+
+export interface CarouselCard {
+  title: string;
+  subtitle?: string;
+  imageUrl?: string;
+  buttons?: ({ type: 'postback'; title: string; payload: string } | { type: 'web_url'; title: string; url: string })[];
+}
+
+export async function sendMetaCarousel(config: MetaSendConfig, to: string, cards: CarouselCard[], opts: MetaSendOptions = {}): Promise<SendResult> {
+  checkRecipient(to);
+  const elements = cards.slice(0, META_CAROUSEL.maxElements).map((c) => {
+    const title = c.title.trim().slice(0, META_CAROUSEL.title);
+    if (!title) throw new MetaSendError('Cada tarjeta necesita un título');
+    if (c.imageUrl && !/^https?:\/\//.test(c.imageUrl)) throw new MetaSendError('La foto de la tarjeta debe ser una url');
+    const buttons = (c.buttons ?? []).slice(0, META_CAROUSEL.maxButtons).map((b) =>
+      b.type === 'postback'
+        ? { type: 'postback', title: b.title.slice(0, META_CAROUSEL.buttonTitle), payload: b.payload.slice(0, 1000) }
+        : { type: 'web_url', title: b.title.slice(0, META_CAROUSEL.buttonTitle), url: b.url },
+    );
+    const subtitle = c.subtitle?.trim().slice(0, META_CAROUSEL.subtitle);
+    // Meta pide algo además del título.
+    if (!subtitle && !c.imageUrl && !buttons.length) throw new MetaSendError('Cada tarjeta necesita foto, subtítulo o botones');
+    return { title, ...(subtitle ? { subtitle } : {}), ...(c.imageUrl ? { image_url: c.imageUrl } : {}), ...(buttons.length ? { buttons } : {}) };
+  });
+  if (!elements.length) throw new MetaSendError('El carrusel está vacío');
+  return sendParts(config, to, [{ attachment: { type: 'template', payload: { template_type: 'generic', elements } } }], opts);
+}
+
 /** "Visto" y "escribiendo…" mientras el bot prepara la respuesta. Si falla no pasa nada. */
 export async function sendMetaSenderAction(config: MetaSendConfig, to: string, action: 'mark_seen' | 'typing_on'): Promise<boolean> {
   checkRecipient(to);

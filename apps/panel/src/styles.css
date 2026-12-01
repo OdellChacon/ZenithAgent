@@ -1502,3 +1502,43 @@ img.preview-media { background: none; }
   .comments-head { flex-wrap: wrap; }
   .wa-template-top { align-items: flex-start; }
 }
+
+/* Origen de los clientes (anuncios, enlaces, publicaciones). */
+.ref-totals { display: flex; gap: 10px; flex-wrap: wrap; }
+.ref-totals > span { flex: 1; min-width: 140px; display: grid; gap: 1px; padding: 10px 12px; border-radius: 12px; background: var(--raise); border: 1px solid var(--line); }
+.ref-totals b { font-family: var(--font-display); font-size: 22px; font-variant-numeric: tabular-nums; }
+.ref-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ref-list li { display: flex; gap: 10px; align-items: center; }
+.ref-icon { flex: none; width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+.ref-icon svg { width: 16px; height: 16px; }
+.ref-icon.ad { background: var(--hot-soft); color: var(--hot); }
+.ref-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.ref-main b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-bar { display: block; height: 4px; border-radius: 999px; background: var(--accent); opacity: .55; }
+.ref-count { flex: none; font-family: var(--font-display); font-weight: 650; font-variant-numeric: tabular-nums; min-width: 28px; text-align: right; }
+.ref-chip { color: var(--accent); }
+
+/* Interruptor con texto (bienvenida de Messenger, respuesta pública). */
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; }
+.toggle-row > span:first-child { display: grid; gap: 1px; }
+
+/* Vista previa de la bienvenida de Messenger. */
+.welcome-text { margin: 0 0 4px; color: var(--ink); }
+.welcome-start { padding: 6px 18px; border-radius: 999px; background: var(--fb); color: white; font-size: 12.5px; font-weight: 650; }
+.welcome-menu { display: grid; gap: 4px; width: 100%; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+.welcome-menu span { font-size: 12px; padding: 5px 8px; border-radius: 8px; background: var(--raise); }
+
+/* Comentarios: oculto y respuesta pública. */
+.comment.is-hidden { opacity: .7; }
+.comment.is-hidden .comment-text { text-decoration: line-through; text-decoration-color: color-mix(in oklch, var(--muted) 60%, transparent); }
+.comment-answer.public { background: var(--accent-soft); }
+.comment-hide { width: 28px; height: 28px; }
+.comment-hide svg { width: 15px; height: 15px; }
+
+/* Carrusel de productos dentro de la conversación. */
+.msg-carousel { display: flex; gap: 8px; overflow-x: auto; max-width: min(520px, 100%); padding-bottom: 4px; scroll-snap-type: x mandatory; }
+.msg-carousel figure { flex: 0 0 150px; margin: 0; scroll-snap-align: start; border-radius: 12px; overflow: hidden; background: var(--raise); border: 1px solid var(--line); }
+.msg-carousel img { width: 100%; aspect-ratio: 1.91 / 1; object-fit: cover; display: block; }
+.msg-carousel figcaption { padding: 6px 8px; font-size: 12px; font-weight: 600; }
+/* Botones largos en la columna lateral (conectar): que bajen de línea en vez de desbordar. */
+.side-card .btn { max-width: 100%; white-space: normal; text-align: center; }

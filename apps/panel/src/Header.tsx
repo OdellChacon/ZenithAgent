@@ -29,7 +29,7 @@ const CHANNELS: { id: Section; label: string; channel: string; soon?: boolean }[
   { id: 'channels', label: 'WhatsApp', channel: 'whatsapp' },
   { id: 'facebook', label: 'Facebook', channel: 'facebook' },
   { id: 'instagram', label: 'Instagram', channel: 'instagram' },
-  { id: 'tiktok', label: 'TikTok', channel: 'tiktok', soon: true },
+  { id: 'tiktok', label: 'TikTok', channel: 'tiktok' },
 ];
 
 const ROLE_LABELS: Record<Me['role'], string> = { owner: 'Propietario', admin: 'Administrador', agent: 'Asesor' };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HUMAN_AGENT_WINDOW_MS, STANDARD_WINDOW_MS, windowExpiresAt, windowState } from '../src/window.js';
+import { HUMAN_AGENT_WINDOW_MS, STANDARD_WINDOW_MS, TIKTOK_WINDOW_MS, windowExpiresAt, windowState } from '../src/window.js';
 
 const last = new Date('2026-11-20T10:00:00Z');
 const at = (ms: number) => new Date(last.getTime() + ms);
@@ -44,10 +44,13 @@ describe('windowState', () => {
     ).toBe('TEMPLATE_ONLY');
   });
 
-  it('TikTok queda cerrado fuera de 24 h mientras sus reglas estén por verificar', () => {
-    expect(windowState({ channel: 'tiktok', lastInboundAt: last, now: at(STANDARD_WINDOW_MS), author: 'agent' })).toBe(
-      'CLOSED',
-    );
+  it('TikTok: 48 h después de cada mensaje del cliente, para el bot y los asesores; después, cerrado', () => {
+    expect(windowState({ channel: 'tiktok', lastInboundAt: last, now: at(STANDARD_WINDOW_MS), author: 'agent' })).toBe('FREE');
+    expect(windowState({ channel: 'tiktok', lastInboundAt: last, now: at(TIKTOK_WINDOW_MS - MIN), author: 'bot' })).toBe('FREE');
+    expect(windowState({ channel: 'tiktok', lastInboundAt: last, now: at(TIKTOK_WINDOW_MS), author: 'agent' })).toBe('CLOSED');
+    // Sin la etiqueta Human Agent de Meta: pasado el plazo nadie puede escribir.
+    expect(windowState({ channel: 'tiktok', lastInboundAt: last, now: at(TIKTOK_WINDOW_MS + MIN), author: 'agent' })).toBe('CLOSED');
+    expect(windowState({ channel: 'tiktok', lastInboundAt: null, now: last, author: 'agent' })).toBe('CLOSED');
   });
 
   it('sin mensajes del usuario: plantilla en WhatsApp, cerrado en los demás', () => {

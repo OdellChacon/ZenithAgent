@@ -6,6 +6,8 @@
 /** Instagram deja contestar un comentario por privado una sola vez y dentro de 7 días (Meta). */
 export const COMMENT_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const COMMENT_REPLY_DEFAULT = '¡Hola! Vimos tu comentario y te escribimos por aquí para ayudarte mejor. ¿Qué estás buscando?';
+/** Respuesta pública del bot debajo del comentario (si el negocio la activa). */
+export const COMMENT_PUBLIC_REPLY_DEFAULT = '¡Gracias por tu comentario! Te escribimos por mensaje privado 😊';
 
 /** Calidad del número según Meta (GET del número, campo quality_rating). */
 export function qualityLabel(rating: string | null | undefined): string {

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  getMessengerWelcome,
+  hideComment,
+  replyToCommentPublicly,
+  sendMetaCarousel,
+  setMessengerWelcome,
   downloadMetaUrl,
   exchangeLongLivedUserToken,
   getIceBreakers,
@@ -338,5 +343,161 @@ describe('descarga del CDN de Meta', () => {
     );
     expect(await downloadMetaUrl('https://a.fbcdn.net/a', { maxBytes: 100, allowedMimeTypes: allowed, fetch: ok })).toMatchObject({ ok: true });
     expect(String(ok.mock.calls[1]![0])).toBe('https://a.fbcdn.net/final');
+  });
+});
+
+describe('Messenger e Instagram: visto, origen, botones propios y comentarios de Facebook (01/12/2026)', () => {
+  const msg = (object: 'page' | 'instagram', messaging: unknown[]) => ({ object, entry: [{ id: PAGE, time: 1, messaging }] });
+
+  it('visto: Messenger trae hasta cuándo leyó; Instagram, el último mensaje visto', () => {
+    expect(parseMetaMessagingWebhook(msg('page', [{ sender: { id: '1' }, recipient: { id: PAGE }, timestamp: 2, read: { watermark: 1458668856253 } }]))[0]).toMatchObject({
+      kind: 'read',
+      from: { externalUserId: '1' },
+      read: { upTo: new Date(1458668856253).toISOString() },
+    });
+    expect(parseMetaMessagingWebhook(msg('instagram', [{ sender: { id: '2' }, recipient: { id: PAGE }, timestamp: 2, read: { mid: 'm_9' } }]))[0]).toMatchObject({
+      kind: 'read',
+      read: { externalMessageId: 'm_9' },
+    });
+  });
+
+  it('origen: aviso suelto (m.me), dentro del primer mensaje (anuncio) y en el botón Empezar', () => {
+    const [link] = parseMetaMessagingWebhook(msg('page', [{ sender: { id: '1' }, recipient: { id: PAGE }, timestamp: 2, referral: { ref: 'volante', source: 'SHORTLINK', type: 'OPEN_THREAD' } }]));
+    expect(link).toMatchObject({ kind: 'referral', referral: { source: 'link', ref: 'volante', raw: 'SHORTLINK' } });
+    const [ad] = parseMetaMessagingWebhook(
+      msg('instagram', [
+        {
+          sender: { id: '2' },
+          recipient: { id: PAGE },
+          timestamp: 2,
+          message: { mid: 'm_ad', text: 'Hola', referral: { ad_id: 123, source: 'ADS', type: 'OPEN_THREAD', ads_context_data: { ad_title: 'Oferta', photo_url: 'https://x/y.jpg' } } },
+        },
+      ]),
+    );
+    expect(ad).toMatchObject({ kind: 'message', text: 'Hola', referral: { source: 'ad', adId: '123', adTitle: 'Oferta', photoUrl: 'https://x/y.jpg' } });
+    const [start] = parseMetaMessagingWebhook(
+      msg('page', [{ sender: { id: '3' }, recipient: { id: PAGE }, timestamp: 2, postback: { mid: 'm_gs', title: 'Empezar', payload: 'EMPEZAR', referral: { ref: 'qr', source: 'SHORTLINK', type: 'OPEN_THREAD' } } }]),
+    );
+    expect(start).toMatchObject({ kind: 'message', text: 'Empezar', referral: { source: 'link', ref: 'qr' } });
+  });
+
+  it('botón propio (carrusel o menú): al bot le llega el texto del payload', () => {
+    const [e] = parseMetaMessagingWebhook(msg('page', [{ sender: { id: '1' }, recipient: { id: PAGE }, timestamp: 2, postback: { mid: 'm_c', title: 'Me interesa', payload: 'msg:Me interesa: Porcelanato Roble' } }]));
+    expect(e).toMatchObject({ kind: 'message', text: 'Me interesa: Porcelanato Roble' });
+  });
+
+  it('comentarios: Facebook (feed) y el formato de Instagram con comment_id', () => {
+    const [fb] = parseMetaMessagingWebhook({
+      object: 'page',
+      entry: [
+        {
+          id: PAGE,
+          time: 1,
+          changes: [
+            { field: 'feed', value: { item: 'comment', verb: 'add', comment_id: `${PAGE}_5`, post_id: `${PAGE}_9`, parent_id: `${PAGE}_9`, message: '¿Precio?', from: { id: '77', name: 'Ana' }, created_time: 1700000000 } },
+          ],
+        },
+      ],
+    });
+    expect(fb).toEqual({
+      channel: 'messenger',
+      channelExternalAccountId: PAGE,
+      externalEventId: `comment:${PAGE}_5`,
+      kind: 'comment',
+      occurredAt: new Date(1700000000 * 1000).toISOString(),
+      comment: { id: `${PAGE}_5`, text: '¿Precio?', mediaId: `${PAGE}_9`, mediaType: 'FB_POST', author: { id: '77', name: 'Ana' } },
+    });
+    // Respuesta a otro comentario: queda el padre. La página comentando o un "me gusta": no.
+    const reply = parseMetaMessagingWebhook({
+      object: 'page',
+      entry: [{ id: PAGE, time: 1, changes: [{ field: 'feed', value: { item: 'comment', verb: 'add', comment_id: 'c2', post_id: 'p', parent_id: 'c1', message: 'Sí', from: { id: '8' } } }] }],
+    });
+    expect(reply[0]!.comment).toMatchObject({ parentId: 'c1' });
+    expect(
+      parseMetaMessagingWebhook({
+        object: 'page',
+        entry: [
+          {
+            id: PAGE,
+            time: 1,
+            changes: [
+              { field: 'feed', value: { item: 'comment', verb: 'add', comment_id: 'c3', post_id: 'p', message: 'Gracias', from: { id: PAGE } } },
+              { field: 'feed', value: { item: 'reaction', verb: 'add', post_id: 'p', from: { id: '9' } } },
+            ],
+          },
+        ],
+      }),
+    ).toEqual([]);
+    const [ig] = parseMetaMessagingWebhook({
+      object: 'instagram',
+      entry: [{ id: PAGE, time: 1, changes: [{ field: 'comments', value: { comment_id: '1789', text: 'Lindo', from: { id: '5', username: 'ana' }, media: { id: 'M', media_product_type: 'REELS' } } }] }],
+    });
+    expect(ig).toMatchObject({ kind: 'comment', comment: { id: '1789', mediaType: 'REELS', author: { username: 'ana' } } });
+  });
+
+  it('carrusel: plantilla genérica con hasta 10 tarjetas, títulos de 80 y 3 botones', async () => {
+    const calls: unknown[] = [];
+    const f = vi.fn<typeof fetch>().mockImplementation(async (_u, init) => {
+      calls.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ message_id: 'm_g' }));
+    });
+    const cards = Array.from({ length: 12 }, (_, i) => ({
+      title: `Producto ${i} ${'x'.repeat(90)}`,
+      imageUrl: `https://bot.test/${i}.jpg`,
+      buttons: [1, 2, 3, 4].map((n) => ({ type: 'postback' as const, title: `Botón número ${n} largo`, payload: `msg:${n}` })),
+    }));
+    const r = await sendMetaCarousel({ graphApiVersion: 'v27.0', pageId: PAGE, accessToken: 't', channel: 'instagram', fetch: f }, '123', cards);
+    expect(r).toEqual({ ok: true, externalMessageId: 'm_g' });
+    const elements = (calls[0] as { message: { attachment: { payload: { elements: { title: string; buttons: { title: string }[] }[] } } } }).message.attachment.payload.elements;
+    expect(elements).toHaveLength(10);
+    expect(elements[0]!.title).toHaveLength(80);
+    expect(elements[0]!.buttons).toHaveLength(3);
+    expect(elements[0]!.buttons[0]!.title).toHaveLength(20);
+    await expect(sendMetaCarousel({ graphApiVersion: 'v27.0', pageId: PAGE, accessToken: 't', channel: 'messenger', fetch: f }, '123', [{ title: 'Solo título' }])).rejects.toThrow();
+  });
+
+  it('bienvenida de Messenger: quita el menú antes que el botón Empezar y guarda saludo y menú', async () => {
+    const calls: { method: string; url: string; body: unknown }[] = [];
+    const current = { data: [{ get_started: { payload: 'EMPEZAR' }, greeting: [{ locale: 'default', text: 'Hola' }], persistent_menu: [{ locale: 'default', call_to_actions: [{ title: 'Ver catálogo' }] }] }] };
+    const f = vi.fn<typeof fetch>().mockImplementation(async (u, init) => {
+      calls.push({ method: String(init?.method), url: String(u), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify(init?.method === 'GET' ? current : { result: 'success' }));
+    });
+    const g = { graphApiVersion: 'v27.0', fetch: f };
+    expect(await getMessengerWelcome(g, 'tok')).toEqual({ getStarted: true, greeting: 'Hola', menu: ['Ver catálogo'] });
+    await setMessengerWelcome(g, 'tok', { getStarted: true, greeting: ' ¡Hola {{user_first_name}}! ', menu: ['Ver catálogo', ' '] });
+    expect(calls[1]).toEqual({
+      method: 'POST',
+      url: 'https://graph.facebook.com/v27.0/me/messenger_profile',
+      body: {
+        get_started: { payload: 'EMPEZAR' },
+        greeting: [{ locale: 'default', text: '¡Hola {{user_first_name}}!' }],
+        persistent_menu: [{ locale: 'default', composer_input_disabled: false, call_to_actions: [{ type: 'postback', title: 'Ver catálogo', payload: 'msg:Ver catálogo' }] }],
+      },
+    });
+    calls.length = 0;
+    await setMessengerWelcome(g, 'tok', { getStarted: false, greeting: '', menu: [] });
+    expect(calls).toEqual([{ method: 'DELETE', url: 'https://graph.facebook.com/v27.0/me/messenger_profile', body: { fields: ['persistent_menu', 'greeting', 'get_started'] } }]);
+    await expect(setMessengerWelcome(g, 'tok', { getStarted: true, greeting: 'x'.repeat(161), menu: [] })).rejects.toThrow('160');
+  });
+
+  it('respuesta pública y ocultar: rutas distintas en Instagram y Facebook', async () => {
+    const calls: { method: string; url: string; body: unknown }[] = [];
+    const f = vi.fn<typeof fetch>().mockImplementation(async (u, init) => {
+      calls.push({ method: String(init?.method), url: String(u), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return new Response(JSON.stringify({ id: 'r1', success: true }));
+    });
+    const g = { graphApiVersion: 'v27.0', fetch: f };
+    expect(await replyToCommentPublicly(g, 'tok', 'instagram', '1789', '¡Gracias!')).toBe('r1');
+    expect(await replyToCommentPublicly(g, 'tok', 'messenger', `${PAGE}_5`, '¡Gracias!')).toBe('r1');
+    await hideComment(g, 'tok', 'instagram', '1789', true);
+    await hideComment(g, 'tok', 'messenger', `${PAGE}_5`, false);
+    expect(calls).toEqual([
+      { method: 'POST', url: 'https://graph.facebook.com/v27.0/1789/replies?message=%C2%A1Gracias%21', body: undefined },
+      { method: 'POST', url: `https://graph.facebook.com/v27.0/${PAGE}_5/comments`, body: { message: '¡Gracias!' } },
+      { method: 'POST', url: 'https://graph.facebook.com/v27.0/1789?hide=true', body: undefined },
+      { method: 'POST', url: `https://graph.facebook.com/v27.0/${PAGE}_5`, body: { is_hidden: false } },
+    ]);
+    await expect(replyToCommentPublicly(g, 'tok', 'instagram', '../me', 'x')).rejects.toThrow('inválido');
   });
 });

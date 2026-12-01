@@ -487,8 +487,11 @@ describe('simulador: Messenger e Instagram', () => {
     const res = await page({ recipient: { id: '24680135792' }, messaging_type: 'RESPONSE', message: { text: 'Buenas' } });
     expect(res.statusCode).toBe(200);
     expect(app.botMessages.at(-1)).toMatchObject({ to: '24680135792', text: 'Buenas', channel: 'messenger' });
-    await vi.waitFor(() => expect(sent).toHaveLength(2));
-    expect(parseMetaMessagingWebhook(JSON.parse(sent[1]!.body))[0]).toMatchObject({ kind: 'status', status: { externalMessageId: res.json().message_id, state: 'delivered' } });
+    // Después del envío llegan la entrega y el "visto" (Messenger: hasta cuándo leyó).
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
+    const receipts = sent.slice(1).flatMap((s) => parseMetaMessagingWebhook(JSON.parse(s.body)));
+    expect(receipts).toContainEqual(expect.objectContaining({ kind: 'status', status: { externalMessageId: res.json().message_id, state: 'delivered' } }));
+    expect(receipts).toContainEqual(expect.objectContaining({ kind: 'read', from: { externalUserId: '24680135792' } }));
 
     expect((await page({ recipient: { id: '24680135792' }, messaging_type: 'MESSAGE_TAG', tag: 'HUMAN_AGENT', message: { text: 'Le escribo yo' } })).statusCode).toBe(200);
     expect((await page({ recipient: { id: '24680135792' }, messaging_type: 'MESSAGE_TAG', tag: 'ACCOUNT_UPDATE', message: { text: 'x' } })).statusCode).toBe(400);

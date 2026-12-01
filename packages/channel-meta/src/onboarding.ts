@@ -24,7 +24,21 @@ export class MetaOnboardingError extends Error {
   }
 }
 
-export const MESSENGER_SUBSCRIBED_FIELDS = ['messages', 'message_echoes', 'message_edits', 'message_deliveries', 'message_reactions', 'messaging_postbacks'];
+/**
+ * Campos de la página: mensajes, "visto" (message_reads), de dónde llegó el cliente
+ * (messaging_referrals) y comentarios de las publicaciones (feed).
+ */
+export const MESSENGER_SUBSCRIBED_FIELDS = [
+  'messages',
+  'message_echoes',
+  'message_edits',
+  'message_deliveries',
+  'message_reads',
+  'message_reactions',
+  'messaging_postbacks',
+  'messaging_referrals',
+  'feed',
+];
 
 function url(config: MetaGraphConfig, path: string, query: Record<string, string> = {}): string {
   if (!/^v\d+\.\d+$/.test(config.graphApiVersion)) throw new MetaOnboardingError('META_GRAPH_API_VERSION debe tener la forma vNN.N');
@@ -76,13 +90,15 @@ export async function subscribePage(config: MetaGraphConfig, token: string, page
 
 /**
  * Permisos que se piden al conectar una página desde el panel (Facebook Login for Business):
- * mensajes de la página y de Instagram, sus webhooks y los comentarios de Instagram (respuesta
- * privada). Según la documentación de Meta para la API de mensajes de Instagram.
+ * mensajes de la página y de Instagram, sus webhooks, y los comentarios (leerlos, contestarlos
+ * en público y ocultarlos) de Instagram y de la página. Según la documentación de Meta.
  */
 export const META_LOGIN_SCOPES = [
   'pages_show_list',
   'pages_messaging',
   'pages_manage_metadata',
+  'pages_read_engagement',
+  'pages_manage_engagement',
   'instagram_basic',
   'instagram_manage_messages',
   'instagram_manage_comments',
@@ -185,10 +201,12 @@ export async function setIceBreakers(config: MetaGraphConfig, pageToken: string,
 }
 
 /**
- * Respuesta privada a un comentario de Instagram: un solo mensaje al que comentó, dentro de 7
- * días (Meta). Devuelve el id del cliente para mensajes (con él sigue la conversación si
- * contesta) y el id del mensaje.
+ * Respuesta privada a un comentario de Instagram o de la página de Facebook: un solo mensaje al
+ * que comentó, dentro de 7 días (Meta). Devuelve el id del cliente para mensajes (con él sigue la
+ * conversación si contesta) y el id del mensaje.
  */
+export const sendPrivateReply = (...args: Parameters<typeof sendInstagramPrivateReply>) => sendInstagramPrivateReply(...args);
+
 export async function sendInstagramPrivateReply(
   config: MetaGraphConfig,
   pageToken: string,
@@ -205,6 +223,100 @@ export async function sendInstagramPrivateReply(
     recipientId: typeof data.recipient_id === 'string' ? data.recipient_id : null,
     messageId: typeof data.message_id === 'string' ? data.message_id : null,
   };
+}
+
+const COMMENT_ID_RE = /^[\w-]{1,100}$/;
+
+/**
+ * Respuesta pública debajo del comentario (documentación de Meta revisada el 01/12/2026):
+ * - Instagram: POST /{ig-comment-id}/replies?message=… (solo a comentarios de primer nivel; no
+ *   a comentarios ocultos). Permiso instagram_manage_comments.
+ * - Facebook: POST /{comment-id}/comments con `message`. Permiso pages_manage_engagement.
+ * Se usa el token de la página. Devuelve el id de la respuesta.
+ */
+export async function replyToCommentPublicly(
+  config: MetaGraphConfig,
+  pageToken: string,
+  channel: 'messenger' | 'instagram',
+  commentId: string,
+  text: string,
+): Promise<string | null> {
+  if (!COMMENT_ID_RE.test(commentId)) throw new MetaOnboardingError('Id de comentario inválido');
+  const body = text.trim();
+  if (!body) throw new MetaOnboardingError('La respuesta está vacía');
+  const data =
+    channel === 'instagram'
+      ? await call(config, 'POST', url(config, `${commentId}/replies`, { message: body.slice(0, 2200) }), pageToken)
+      : await call(config, 'POST', url(config, `${commentId}/comments`), pageToken, { message: body.slice(0, 8000) });
+  return typeof data.id === 'string' ? data.id : null;
+}
+
+/**
+ * Oculta (o vuelve a mostrar) un comentario: queda visible solo para quien lo escribió.
+ * Instagram: POST /{ig-comment-id}?hide=true. Facebook: POST /{comment-id} con is_hidden.
+ */
+export async function hideComment(config: MetaGraphConfig, pageToken: string, channel: 'messenger' | 'instagram', commentId: string, hidden: boolean): Promise<void> {
+  if (!COMMENT_ID_RE.test(commentId)) throw new MetaOnboardingError('Id de comentario inválido');
+  if (channel === 'instagram') await call(config, 'POST', url(config, commentId, { hide: String(hidden) }), pageToken);
+  else await call(config, 'POST', url(config, commentId), pageToken, { is_hidden: hidden });
+}
+
+/**
+ * Pantalla de bienvenida de Messenger (Messenger Profile API, revisada el 01/12/2026): el botón
+ * "Empezar" (get_started, manda un postback con el payload), el saludo que se ve antes de
+ * escribir (greeting, por idioma; "default" es obligatorio) y el menú fijo (persistent_menu,
+ * hasta 20 botones de 30 caracteres; Meta recomienda no más de 5; necesita el botón Empezar).
+ * El largo del saludo no se pudo leer en la documentación: se usan 160 caracteres **[por
+ * confirmar]**. Meta permite 10 cambios cada 10 minutos por página.
+ */
+export const MESSENGER_WELCOME = { greetingMax: 160, menuMax: 5, menuTitleMax: 30 };
+
+export interface MessengerWelcome {
+  getStarted: boolean;
+  greeting: string;
+  /** Botones del menú fijo: al tocarlo, el bot recibe ese texto. */
+  menu: string[];
+}
+
+export async function getMessengerWelcome(config: MetaGraphConfig, pageToken: string): Promise<MessengerWelcome> {
+  const data = await call(config, 'GET', url(config, 'me/messenger_profile', { fields: 'get_started,greeting,persistent_menu' }), pageToken);
+  const row = (Array.isArray(data.data) ? data.data[0] : undefined) as
+    | { get_started?: { payload?: string }; greeting?: { locale?: string; text?: string }[]; persistent_menu?: { locale?: string; call_to_actions?: { title?: string }[] }[] }
+    | undefined;
+  const greeting = row?.greeting?.find((g) => g.locale === 'default') ?? row?.greeting?.[0];
+  const menu = row?.persistent_menu?.find((m) => m.locale === 'default') ?? row?.persistent_menu?.[0];
+  return {
+    getStarted: Boolean(row?.get_started),
+    greeting: greeting?.text ?? '',
+    menu: (menu?.call_to_actions ?? []).map((c) => String(c.title ?? '')).filter(Boolean),
+  };
+}
+
+export async function setMessengerWelcome(config: MetaGraphConfig, pageToken: string, w: MessengerWelcome): Promise<void> {
+  const greeting = w.greeting.trim();
+  const menu = w.menu.map((m) => m.trim()).filter(Boolean);
+  if (greeting.length > MESSENGER_WELCOME.greetingMax) throw new MetaOnboardingError(`El saludo puede tener hasta ${MESSENGER_WELCOME.greetingMax} caracteres`);
+  if (menu.length > MESSENGER_WELCOME.menuMax) throw new MetaOnboardingError(`El menú puede tener hasta ${MESSENGER_WELCOME.menuMax} botones`);
+  if (menu.some((m) => m.length > MESSENGER_WELCOME.menuTitleMax)) throw new MetaOnboardingError(`Cada botón del menú puede tener hasta ${MESSENGER_WELCOME.menuTitleMax} caracteres`);
+  // El menú necesita el botón Empezar.
+  const getStarted = w.getStarted || menu.length > 0;
+  const set: Record<string, unknown> = {};
+  const remove: string[] = [];
+  if (getStarted) set.get_started = { payload: 'EMPEZAR' };
+  else remove.push('get_started');
+  if (greeting) set.greeting = [{ locale: 'default', text: greeting }];
+  else remove.push('greeting');
+  if (menu.length) {
+    set.persistent_menu = [
+      { locale: 'default', composer_input_disabled: false, call_to_actions: menu.map((title) => ({ type: 'postback', title, payload: `msg:${title}` })) },
+    ];
+  } else remove.push('persistent_menu');
+  // El menú se borra antes que el botón Empezar (Meta no deja quitar el botón con menú puesto).
+  if (remove.length) {
+    const order = ['persistent_menu', 'greeting', 'get_started'].filter((f) => remove.includes(f));
+    await call(config, 'DELETE', url(config, 'me/messenger_profile'), pageToken, { fields: order });
+  }
+  if (Object.keys(set).length) await call(config, 'POST', url(config, 'me/messenger_profile'), pageToken, set);
 }
 
 /**

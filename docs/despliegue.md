@@ -66,10 +66,14 @@ nunca la tienen, para que una fuga en la app no dé acceso por encima del aislam
    - WhatsApp: `https://<DOMAIN>/webhooks/meta/whatsapp`
    - Messenger: `https://<DOMAIN>/webhooks/meta/messenger`
    - Instagram: `https://<DOMAIN>/webhooks/meta/instagram`
+   - TikTok: `https://<DOMAIN>/webhooks/tiktok` (se registra con la API de TikTok, ver [tiktok.md](tiktok.md))
 2. WhatsApp: el dueño entra al panel → sección WhatsApp → **Conectar WhatsApp**.
-3. Messenger e Instagram: con el token de la página,
+3. Messenger e Instagram: desde el panel (Facebook o Instagram → **Iniciar sesión con Facebook**). Plan B, con el token de la página:
    `META_PAGE_ACCESS_TOKEN=<token> sh deploy/admin.sh connect-meta --tenant inversiones-mora-mora --page-id <id> --instagram`
-4. Revisión completa antes de probar con clientes: ver [prueba-numero-real.md](prueba-numero-real.md).
+4. TikTok: el dueño entra al panel → sección TikTok → **Conectar con TikTok**.
+5. Carrusel de productos: `PUBLIC_BASE_URL=https://<DOMAIN>` y `MEDIA_URL_SECRET` en `.env.production`
+   (Caddy ya manda `/media/p/*` al gateway). Sin ellos, las fotos van sueltas.
+6. Revisión completa antes de probar con clientes: ver [prueba-numero-real.md](prueba-numero-real.md).
 
 ## 3. Actualizar a una versión nueva
 

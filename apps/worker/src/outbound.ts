@@ -1,4 +1,4 @@
-import { decryptCredentials, windowState, type Channel, type OutboundJobData } from '@zenith/core';
+import { decryptCredentials, TIKTOK_MAX_MESSAGES_PER_WINDOW, windowState, type Channel, type OutboundJobData } from '@zenith/core';
 import {
   sendWhatsAppImage,
   sendWhatsAppInteractive,
@@ -12,13 +12,16 @@ import {
 } from '@zenith/channel-whatsapp';
 import {
   sendMetaAttachment,
+  sendMetaCarousel,
   sendMetaQuickReplies,
   sendMetaText,
   uploadMetaAttachment,
   type MetaAttachmentType,
   type MetaSendConfig,
   type MetaSendProgress,
+  type CarouselCard,
 } from '@zenith/channel-meta';
+import { sendTikTokImage, sendTikTokOptions, sendTikTokText, TIKTOK_CARD, uploadTikTokImage, type TikTokSendConfig } from '@zenith/channel-tiktok';
 import { withTenant, type Pool } from '@zenith/db';
 
 export interface OutboundDeps {
@@ -26,6 +29,13 @@ export interface OutboundDeps {
   masterKey: Buffer;
   graphApiVersion: string;
   graphBaseUrl?: string;
+  /** API de TikTok (por defecto la real; en local, el simulador). */
+  tiktokApiBaseUrl?: string;
+  /**
+   * Url pública y firmada de una foto del catálogo (la sirve el gateway). Sin ella no hay
+   * carrusel: Messenger e Instagram piden la foto por url.
+   */
+  productImageUrl?: (tenantId: string, productImageId: string) => string;
   fetch?: typeof fetch;
   now?: () => Date;
   maxAttempts?: number;
@@ -50,7 +60,20 @@ export type OutboundPayload =
   /** Archivo que subió un asesor desde el panel (message_files). */
   | { kind: 'file'; fileId: string; caption?: string; to: string; author: Author }
   /** Catálogo de productos que el asesor arrastró al chat (catalogs). */
-  | { kind: 'catalog'; catalogId: string; caption?: string; to: string; author: Author };
+  | { kind: 'catalog'; catalogId: string; caption?: string; to: string; author: Author }
+  /**
+   * Carrusel de productos (Messenger e Instagram): una tarjeta por producto con su foto, nombre,
+   * detalle y botones. Al tocar un botón, al bot le llega el texto del botón.
+   */
+  | { kind: 'carousel'; items: CarouselItem[]; to: string; author: Author };
+
+export interface CarouselItem {
+  productImageId: string;
+  title: string;
+  subtitle?: string;
+  /** Botones (hasta 3): el texto que ve el cliente y el que le llega al bot al tocarlo. */
+  buttons?: { title: string; text: string }[];
+}
 
 interface Claimed {
   id: string;
@@ -91,6 +114,7 @@ interface ChannelSender {
   media(to: string, m: { mediaType: 'image' | 'video' | 'document'; id: string; caption?: string; filename?: string }): Promise<SendResult>;
   template(to: string, t: { name: string; language: string; bodyParams: string[]; headerImageId?: string }): Promise<SendResult>;
   options(to: string, text: string, options: string[]): Promise<SendResult>;
+  carousel?(to: string, cards: CarouselCard[]): Promise<SendResult>;
 }
 
 function whatsappSender(config: WhatsAppSendConfig): ChannelSender {
@@ -123,6 +147,50 @@ function metaSender(config: MetaSendConfig, humanAgent: boolean, progress: MetaS
       sendMetaAttachment(config, to, { type: META_ATTACHMENT[m.mediaType], attachmentId: m.id, ...(m.caption ? { caption: m.caption } : {}) }, { humanAgent, progress }),
     template: async () => ({ ok: false, retryable: false, httpStatus: null, message: 'Las plantillas solo existen en WhatsApp' }),
     options: (to, text, options) => sendMetaQuickReplies(config, to, text, options, { humanAgent, progress }),
+    carousel: (to, cards) => sendMetaCarousel(config, to, cards, { humanAgent, progress }),
+  };
+}
+
+const unsupported = (message: string): Promise<SendResult> => Promise.resolve({ ok: false, retryable: false, httpStatus: null, message });
+const TIKTOK_ONLY_PHOTOS = 'TikTok solo permite mandar fotos (no videos ni documentos)';
+
+/**
+ * TikTok: solo texto, fotos (JPG o PNG) y preguntas con hasta 3 botones. Una foto no lleva pie:
+ * el texto va aparte. Las partes se guardan como en Meta para no repetirlas en un reintento.
+ */
+function tiktokSender(config: TikTokSendConfig, progress: MetaSendProgress): ChannelSender {
+  const parts = async (steps: (() => Promise<SendResult>)[]): Promise<SendResult> => {
+    let last: SendResult | null = null;
+    for (let i = progress.skip; i < steps.length; i++) {
+      last = await steps[i]!();
+      if (!last.ok) return last;
+      await progress.onPart(i, last.externalMessageId);
+    }
+    if (last) return last;
+    return progress.lastExternalId
+      ? { ok: true, externalMessageId: progress.lastExternalId }
+      : { ok: false, retryable: false, httpStatus: null, message: 'No quedaba nada por enviar y no hay id del último mensaje' };
+  };
+  return {
+    async upload(data, mimeType, type, filename) {
+      if (type !== 'image') return { ok: false, retryable: false, httpStatus: null, message: TIKTOK_ONLY_PHOTOS };
+      const r = await uploadTikTokImage(config, data, mimeType, filename);
+      return r.ok ? { ok: true, id: r.mediaId } : r;
+    },
+    text: (to, text) => sendTikTokText(config, to, text),
+    media: (to, m) => {
+      if (m.mediaType !== 'image') return unsupported(TIKTOK_ONLY_PHOTOS);
+      const steps = [() => sendTikTokImage(config, to, m.id)];
+      const caption = m.caption?.trim();
+      if (caption) steps.push(() => sendTikTokText(config, to, caption));
+      return parts(steps);
+    },
+    template: () => unsupported('Las plantillas solo existen en WhatsApp'),
+    // La pregunta va en la tarjeta si entra (40 caracteres); si no, el texto va antes.
+    options: (to, text, options) => {
+      if (text.trim().length <= TIKTOK_CARD.title) return sendTikTokOptions(config, to, text, options);
+      return parts([() => sendTikTokText(config, to, text), () => sendTikTokOptions(config, to, 'Elige una opción', options)]);
+    },
   };
 }
 
@@ -317,9 +385,20 @@ export async function processOutboundMessage(
     return { result: 'blocked_window' };
   }
 
-  if (claimed.channel !== 'whatsapp' && claimed.channel !== 'messenger' && claimed.channel !== 'instagram') {
-    await finish('failed', { error: `canal ${claimed.channel} aún no implementado` });
-    return { result: 'failed', reason: 'channel_not_implemented' };
+  if (claimed.channel === 'tiktok') {
+    // TikTok deja mandar hasta 10 mensajes después de cada mensaje del cliente.
+    const used = await withTenant(deps.pool, job.tenantId, async (client) => {
+      const r = await client.query<{ n: string }>(
+        `SELECT count(*) AS n FROM outbound_messages
+          WHERE conversation_id = $1 AND id <> $2 AND status IN ('sent', 'delivered', 'read') AND updated_at >= $3`,
+        [claimed.conversation_id, claimed.id, claimed.last_inbound_at],
+      );
+      return Number(r.rows[0]?.n ?? 0);
+    });
+    if (used >= TIKTOK_MAX_MESSAGES_PER_WINDOW) {
+      await finish('blocked_window', { error: `TikTok permite ${TIKTOK_MAX_MESSAGES_PER_WINDOW} mensajes por cada mensaje del cliente` });
+      return { result: 'blocked_window' };
+    }
   }
   if (!claimed.credentials_enc) {
     await finish('failed', { error: 'la cuenta de canal no tiene credenciales' });
@@ -377,6 +456,11 @@ export async function processOutboundMessage(
   let sender: ChannelSender;
   if (claimed.channel === 'whatsapp') {
     sender = whatsappSender({ ...common, phoneNumberId: claimed.external_account_id });
+  } else if (claimed.channel === 'tiktok') {
+    const tiktok: TikTokSendConfig = { businessId: claimed.external_account_id, accessToken: creds.accessToken };
+    if (deps.tiktokApiBaseUrl) tiktok.apiBaseUrl = deps.tiktokApiBaseUrl;
+    if (deps.fetch) tiktok.fetch = deps.fetch;
+    sender = tiktokSender(tiktok, progress);
   } else {
     // Messenger: la cuenta es la página. Instagram: se envía por la página vinculada.
     const pageId = claimed.channel === 'messenger' ? claimed.external_account_id : creds.pageId;
@@ -499,6 +583,19 @@ export async function processOutboundMessage(
       res = await sender.template(payload.to, { name, language, bodyParams, ...(headerImageId ? { headerImageId } : {}) });
     } else if (payload.kind === 'options') {
       res = await sender.options(payload.to, payload.text, payload.options);
+    } else if (payload.kind === 'carousel') {
+      const imageUrl = deps.productImageUrl;
+      if (!sender.carousel || !imageUrl) {
+        await finish('failed', { error: 'el carrusel solo existe en Messenger e Instagram, con la url pública configurada' });
+        return { result: 'failed', reason: 'invalid_message' };
+      }
+      const cards: CarouselCard[] = payload.items.map((it) => ({
+        title: it.title,
+        ...(it.subtitle ? { subtitle: it.subtitle } : {}),
+        imageUrl: imageUrl(job.tenantId, it.productImageId),
+        buttons: (it.buttons ?? []).map((b) => ({ type: 'postback' as const, title: b.title, payload: `msg:${b.text}` })),
+      }));
+      res = await sender.carousel(payload.to, cards);
     } else {
       res = await sender.text(payload.to, payload.text);
     }

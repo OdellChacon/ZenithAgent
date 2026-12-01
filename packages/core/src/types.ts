@@ -7,7 +7,43 @@ export type Channel = (typeof CHANNELS)[number];
  * history: chats anteriores que Meta manda una sola vez al conectar un número que ya usaba
  * la app (coexistencia). account: aviso sobre la conexión del número (desconexión, etc.).
  */
-export type EventKind = 'message' | 'echo' | 'history' | 'account' | 'contact' | 'status' | 'edit' | 'reaction' | 'template' | 'identity' | 'comment' | 'unsupported';
+export type EventKind =
+  | 'message'
+  | 'echo'
+  | 'history'
+  | 'account'
+  | 'contact'
+  | 'status'
+  | 'read'
+  | 'referral'
+  | 'edit'
+  | 'reaction'
+  | 'template'
+  | 'identity'
+  | 'comment'
+  | 'unsupported';
+
+/**
+ * De dónde llegó el cliente: un anuncio (clic para enviar mensaje), un enlace con referencia
+ * (m.me, ig.me, wa.me con texto, TikTok.me) u otra fuente. Se guarda en la conversación para
+ * saber qué anuncios y enlaces traen clientes.
+ */
+export interface Referral {
+  source: 'ad' | 'link' | 'post' | 'other';
+  /** Parámetro `ref` del enlace o del anuncio. */
+  ref?: string;
+  adId?: string;
+  /** Título o nombre del anuncio. */
+  adTitle?: string;
+  /** Foto o miniatura del anuncio (url del CDN de la plataforma). */
+  photoUrl?: string;
+  /** Publicación de origen (id o url). */
+  postId?: string;
+  /** Texto prellenado del enlace (TikTok.me). */
+  prefilled?: string;
+  /** Valor original de la plataforma (ADS, SHORTLINK, IGME, short_link…). */
+  raw?: string;
+}
 
 /** Un mensaje del historial importado. `fromBusiness`: lo mandó el negocio, no el cliente. */
 export interface HistoryMessage {
@@ -90,6 +126,17 @@ export interface ParsedEvent {
   text?: string;
   media?: MediaRef[];
   status?: { externalMessageId: string; state: DeliveryState; errorCode?: string };
+  /**
+   * `kind = 'read'`: el cliente (`from`) leyó los mensajes del negocio. Messenger y TikTok
+   * mandan hasta qué momento leyó (`upTo`, todo lo enviado antes); Instagram, el último mensaje
+   * visto (`externalMessageId`, y todo lo anterior).
+   */
+  read?: { upTo?: string; externalMessageId?: string };
+  /**
+   * De dónde llegó el cliente. En `kind = 'message'` acompaña al primer mensaje (anuncio); en
+   * `kind = 'referral'` llega solo, cuando un cliente que ya escribió antes vuelve por un enlace.
+   */
+  referral?: Referral;
   /** Chat del historial (`kind = 'history'`): cliente y sus mensajes de este tramo. */
   history?: { progress: number; messages: HistoryMessage[] };
   /** `kind = 'account'`. */
@@ -123,14 +170,17 @@ export interface ParsedEvent {
    * negocio en la historia del cliente (`mention`). `url` es el archivo de la historia en Meta.
    */
   story?: { kind: 'reply' | 'mention'; url?: string; id?: string };
-  /** `kind = 'comment'`: comentario de un cliente en una publicación de Instagram del negocio. */
+  /**
+   * `kind = 'comment'`: comentario de un cliente en una publicación del negocio (Instagram, la
+   * página de Facebook o un video de TikTok). `mediaId` es la publicación.
+   */
   comment?: {
     id: string;
     text: string;
     parentId?: string;
     mediaId?: string;
     mediaType?: string;
-    author: { id?: string; username?: string };
+    author: { id?: string; username?: string; name?: string };
   };
   /** Tipo original cuando `kind = 'unsupported'` (ej. "location", "reaction"). */
   unsupportedType?: string;
