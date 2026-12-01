@@ -89,6 +89,11 @@ export interface ToolContext {
    * tiene la herramienta enviar_catalogo.
    */
   catalogDocs?: CatalogDoc[];
+  /**
+   * WhatsApp con el formulario de cotización publicado y que el cliente todavía no recibió en
+   * esta conversación. Sin esto el bot no tiene la herramienta enviar_formulario_cotizacion.
+   */
+  quoteForm?: boolean;
 }
 
 /** Lo que las herramientas piden al sistema además de responder (se aplica al guardar). */
@@ -111,6 +116,8 @@ export interface ToolEffects {
   catalogs?: { catalogId: string; title: string }[];
   /** Opciones para tocar debajo del último mensaje (botones o lista en WhatsApp). */
   options?: string[];
+  /** Mandar el formulario de cotización después del texto. */
+  quoteForm?: boolean;
 }
 
 /** Opciones para tocar: de 2 a 10, de hasta 20 caracteres (lo que admiten WhatsApp, Messenger e Instagram). */
@@ -264,6 +271,22 @@ export function catalogToolDefinition(docs: CatalogDoc[]): Anthropic.Beta.BetaTo
     },
   };
 }
+
+/**
+ * Formulario de cotización de WhatsApp: el cliente deja nombre, producto, metros, uso y ciudad
+ * dentro del chat. Solo existe si el número lo tiene publicado y no se mandó antes.
+ */
+export const QUOTE_FORM_TOOL: Anthropic.Beta.BetaTool = {
+  name: 'enviar_formulario_cotizacion',
+  description:
+    'Envía al cliente, después de tu mensaje, un formulario de WhatsApp para pedir cotización (nombre, producto, metros cuadrados, ' +
+    'para dónde es y ciudad). Úsala en vez de derivar_a_asesor cuando el cliente pide precio, presupuesto o cotización y todavía ' +
+    'no dio esos datos. En tu mensaje dile que toque el botón "Pedir cotización" para dejar los datos. En ese mismo turno no ' +
+    'uses derivar_a_asesor: espera sus respuestas (un mensaje que empieza con "📝 Formulario de cotización"), agradécelas y ' +
+    'entonces usa derivar_a_asesor con ese resumen.',
+  strict: true,
+  input_schema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+};
 
 // --------------------------------------------------------------------- validación
 
@@ -595,6 +618,15 @@ export async function runTool(name: string, input: unknown, ctx: ToolContext, ef
       return json({
         catalogo_que_se_enviara: doc.title,
         indicacion: 'El archivo llega antes de tu mensaje: habla de él como ya enviado ("ahí tiene el catálogo de grifería") y sigue ayudándolo.',
+      });
+    }
+
+    case 'enviar_formulario_cotizacion': {
+      if (!ctx.quoteForm) return error('El formulario de cotización no está disponible en esta conversación');
+      effects.quoteForm = true;
+      return json({
+        ok: true,
+        indicacion: 'El formulario llega justo después de tu mensaje con el botón "Pedir cotización". Pídele que lo toque y deje sus datos; no repitas las preguntas del formulario.',
       });
     }
 

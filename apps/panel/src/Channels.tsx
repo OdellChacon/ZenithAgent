@@ -5,6 +5,7 @@ import { EmptyState } from './EmptyState';
 import { runEmbeddedSignup, type SignupConfig } from './signup';
 import { playSound } from './sounds';
 import { TemplateCreator } from './TemplateCreator';
+import { WhatsAppExtras } from './WhatsAppExtras';
 import { ChannelBadge } from './ui';
 
 /** Id de cuenta ficticio para el simulador local (no hay cuenta de Meta real). */
@@ -293,7 +294,12 @@ export function Channels({ tick }: { tick: number }) {
               />
             </div>
           )}
-          {items?.map((c) => <NumberCard key={c.id} c={c} />)}
+          {items?.map((c) => (
+            <div key={c.id} className="wa-number">
+              <NumberCard c={c} />
+              <WhatsAppExtras c={c} canManage={canManage} onChanged={() => setRefresh((r) => r + 1)} />
+            </div>
+          ))}
           {(templates.length > 0 || canManage) && <Templates templates={templates} canCreate={canManage} onCreate={() => setCreating(true)} />}
         </div>
 

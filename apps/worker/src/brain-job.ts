@@ -1,4 +1,4 @@
-import { catalogSendLimit, decryptCredentials, outboundIdempotencyKey, type BrainJobData, type Channel } from '@zenith/core';
+import { catalogSendLimit, decryptCredentials, linkButton, outboundIdempotencyKey, type BrainJobData, type Channel } from '@zenith/core';
 import { markWhatsAppRead } from '@zenith/channel-whatsapp';
 import { getMetaProfile, sendMetaSenderAction } from '@zenith/channel-meta';
 import { sendTikTokSenderAction } from '@zenith/channel-tiktok';
@@ -97,10 +97,29 @@ interface Snapshot {
   externalAccountId: string;
   triggerExternalId: string | null;
   contactId: string;
+  /** WhatsApp: catálogo de Meta del número y si el bot muestra los productos con carrito. */
+  waCatalog: { id: string; cart: boolean } | null;
+  /** WhatsApp: formulario de cotización publicado que el bot todavía puede mandar. */
+  quoteFlowId: string | null;
   history: (HistoryMessage & { external_media_id: string | null; media_url: string | null; mime_type: string | null; external_message_id: string | null })[];
 }
 
 const REPLY_STEP = 'reply';
+
+/**
+ * Id de cada producto en el catálogo de Meta, en el orden pedido: su código o, si no tiene, su id
+ * en el catálogo de la tienda.
+ */
+async function productCodes(client: PoolClient, productIds: string[]): Promise<{ productId: string; sku: string }[]> {
+  const { rows } = await client.query<{ id: string; sku: string }>(
+    `SELECT id, COALESCE(nullif(btrim(sku), ''), external_id) AS sku FROM products WHERE id = ANY($1::uuid[])`,
+    [productIds],
+  );
+  return productIds.flatMap((id) => {
+    const r = rows.find((x) => x.id === id);
+    return r ? [{ productId: id, sku: r.sku }] : [];
+  });
+}
 
 async function latestInboundId(client: PoolClient, conversationId: string): Promise<string | null> {
   const { rows } = await client.query<{ id: string }>(
@@ -132,8 +151,17 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
       recipient: string | null;
       customer_name: string | null;
       contact_id: string;
+      wa_catalog_id: string | null;
+      wa_catalog_cart: boolean;
+      wa_quote_flow_id: string | null;
+      wa_quote_flow_status: string | null;
+      quote_form_used: boolean;
     }>(
       `SELECT c.mode, c.status, ca.channel, ca.id AS channel_account_id, ca.external_account_id, ca.credentials_enc, c.contact_id,
+              ca.wa_catalog_id, ca.wa_catalog_cart, ca.wa_quote_flow_id, ca.wa_quote_flow_status,
+              -- El formulario de cotización se manda una vez por conversación (o si ya lo llenó).
+              EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id
+                        AND (m.attachments @> '[{"quoteForm": true}]' OR (m.direction = 'in' AND m.attachments->0 ? 'form'))) AS quote_form_used,
               (SELECT ct.name FROM contacts ct WHERE ct.id = c.contact_id) AS customer_name,
               (SELECT ci.external_user_id FROM contact_identities ci
                 WHERE ci.contact_id = c.contact_id AND ci.channel = ca.channel LIMIT 1) AS recipient
@@ -204,6 +232,9 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
     return {
       catalogDocs,
       storefrontImageId: storefront.rows[0]?.id ?? null,
+      waCatalog: row.channel === 'whatsapp' && row.wa_catalog_id ? { id: row.wa_catalog_id, cart: row.wa_catalog_cart } : null,
+      quoteFlowId:
+        row.channel === 'whatsapp' && row.wa_quote_flow_id && row.wa_quote_flow_status === 'published' && !row.quote_form_used ? row.wa_quote_flow_id : null,
       externalAccountId: row.external_account_id,
       triggerExternalId: trigger.rows[0]?.external_message_id ?? null,
       channel: row.channel,
@@ -305,6 +336,7 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
         catalog: createCatalogReader(pool, job.tenantId),
         wastePercent: settings.boxes.wastePercent,
         hasStorefrontPhoto: Boolean(snapshot.storefrontImageId),
+        ...(snapshot.quoteFlowId ? { quoteForm: true } : {}),
         ...(snapshot.catalogDocs.length
           ? { catalogDocs: snapshot.catalogDocs.map(({ id, title, description, category }) => ({ id, title, description, category })) }
           : {}),
@@ -414,9 +446,15 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
       }
     }
     const isMeta = snapshot.channel === 'messenger' || snapshot.channel === 'instagram';
+    const isWhatsApp = snapshot.channel === 'whatsapp';
     const photos = snapshot.channel === 'tiktok' ? brain.photos.slice(0, TIKTOK_PHOTOS_PER_REPLY) : brain.photos;
-    if (deps.carousel && isMeta && photos.length >= 2) {
-      // Messenger e Instagram: las fotos van juntas en un carrusel, cada una con sus botones.
+    // WhatsApp con el catálogo de Meta y carrito: los productos van con su ficha de Meta (el
+    // cliente puede armar el pedido). Se identifican por su código (products.sku).
+    const cartIds = snapshot.waCatalog?.cart && photos.length ? await productCodes(client, photos.map((p) => p.productId)) : [];
+    const useCart = cartIds.length > 0;
+    const useCarousel = !useCart && Boolean(deps.carousel) && (isMeta || isWhatsApp) && photos.length >= 2;
+    if (useCart || useCarousel) {
+      // Las fotos van juntas en un carrusel, cada una con sus botones.
       const cards = (
         await client.query<{ product_id: string; image_id: string; format: string | null; category_name: string | null }>(
           `SELECT p.id AS product_id, p.format, p.category_name,
@@ -431,7 +469,33 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
         const subtitle = [card.format, card.category_name].filter(Boolean).join(' · ');
         return [{ productImageId: card.image_id, title: photo.name, ...(subtitle ? { subtitle } : {}), buttons: carouselButtons(photo.name) }];
       });
-      if (items.length) {
+      if (useCart) {
+        const names = photos.filter((p) => cartIds.some((c) => c.productId === p.productId)).map((p) => p.name);
+        const id = await queue(
+          'image',
+          names.join(' · '),
+          {
+            kind: 'products',
+            catalogId: snapshot.waCatalog!.id,
+            header: names.length > 1 ? 'Productos para ti' : names[0]!,
+            text:
+              names.length > 1
+                ? 'Toca cada producto para ver el detalle y agregarlo al carrito 🛒'
+                : 'Toca el producto para ver el detalle o agregarlo al carrito 🛒',
+            retailerIds: cartIds.map((c) => c.sku),
+            // Si Meta no los encuentra en su catálogo, sale el carrusel con las fotos.
+            ...(items.length ? { fallback: items } : {}),
+            to: snapshot.recipient,
+            author: 'bot',
+          },
+          outboundIdempotencyKey(job.conversationId, job.triggerMessageId, 'products'),
+          items.map((i) => ({ productImageId: i.productImageId, title: i.title, carousel: true, catalog: true })),
+        );
+        if (id) {
+          ordered.push(id);
+          pauses.push(0);
+        }
+      } else if (items.length) {
         const id = await queue(
           'image',
           items.map((i) => i.title).join(' · '),
@@ -445,7 +509,7 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
         }
       }
     }
-    for (const photo of deps.carousel && isMeta && photos.length >= 2 ? [] : photos) {
+    for (const photo of useCart || useCarousel ? [] : photos) {
       const image = await client.query<{ id: string }>(
         'SELECT id FROM product_images WHERE product_id = $1 ORDER BY position LIMIT 1',
         [photo.productId],
@@ -498,14 +562,18 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
     for (const [i, bubble] of bubbles.entries()) {
       // Las opciones para tocar van con el último mensaje (el que termina con la pregunta).
       const options = i === bubbles.length - 1 && brain.options?.length ? brain.options : null;
+      // WhatsApp: un enlace del mensaje sale como botón ("Ver en la web", "Ver en el mapa"…).
+      const link = isWhatsApp && !options ? linkButton(bubble, { website: settings.business.website, visualizer: settings.business.visualizer }) : null;
       const id = await queue(
         'text',
-        bubble,
+        link ? link.body : bubble,
         options
           ? { kind: 'options', text: bubble, options, to: snapshot.recipient, author: 'bot' }
-          : { kind: 'text', text: bubble, to: snapshot.recipient, author: 'bot' },
+          : link
+            ? { kind: 'link', text: link.body, url: link.url, button: link.button, to: snapshot.recipient, author: 'bot' }
+            : { kind: 'text', text: bubble, to: snapshot.recipient, author: 'bot' },
         i === 0 ? key : outboundIdempotencyKey(job.conversationId, job.triggerMessageId, `${REPLY_STEP}:${i + 1}`),
-        options ? [{ options }] : [],
+        options ? [{ options }] : link ? [{ link: { url: link.url, button: link.button } }] : [],
       );
       if (!id) {
         // Otro intento ya guardó la respuesta: se deshace esta transacción.
@@ -515,6 +583,22 @@ export async function processBrainJob(deps: BrainJobDeps, job: BrainJobData): Pr
       // El primer mensaje sale sin espera si no hubo fotos: el cliente ya esperó al bot.
       pauses.push(ordered.length ? typingPauseMs(bubble) : 0);
       ordered.push(id);
+    }
+
+    // El formulario de cotización va después del texto que lo presenta.
+    if (brain.quoteForm && snapshot.quoteFlowId) {
+      const text = 'Toca el botón para dejar tus datos y un asesor te prepara la cotización.';
+      const id = await queue(
+        'text',
+        text,
+        { kind: 'form', flowId: snapshot.quoteFlowId, text, to: snapshot.recipient, author: 'bot' },
+        outboundIdempotencyKey(job.conversationId, job.triggerMessageId, 'quote-form'),
+        [{ quoteForm: true }],
+      );
+      if (id) {
+        pauses.push(typingPauseMs(text));
+        ordered.push(id);
+      }
     }
 
     if (brain.stopFollowups) {

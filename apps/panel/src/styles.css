@@ -1542,3 +1542,17 @@ img.preview-media { background: none; }
 .msg-carousel figcaption { padding: 6px 8px; font-size: 12px; font-weight: 600; }
 /* Botones largos en la columna lateral (conectar): que bajen de línea en vez de desbordar. */
 .side-card .btn { max-width: 100%; white-space: normal; text-align: center; }
+
+/* WhatsApp: formulario de cotización y catálogo con carrito de cada número. */
+.wa-number { display: grid; gap: 12px; }
+.wa-extras { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px 28px; padding: 18px 20px; }
+.wa-extra { display: grid; gap: 8px; align-content: start; }
+.wa-extra .section-title { display: flex; align-items: center; gap: 8px; }
+.wa-extra .section-title .chip { margin-left: auto; }
+.wa-extra p { margin: 0; }
+.wa-extra .btn { justify-self: start; }
+/* Botón de enlace, formulario o carrito que vio el cliente (WhatsApp). */
+.msg-link { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; padding: 5px 12px; border-radius: 999px; font-size: 12.5px;
+            color: var(--accent); background: var(--panel-solid); border: 1px solid color-mix(in oklch, var(--accent) 35%, var(--line));
+            text-decoration: none; max-width: 100%; }
+.msg-link:hover { border-color: var(--accent); }

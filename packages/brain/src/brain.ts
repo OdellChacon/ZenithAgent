@@ -1,6 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import type { BetaMessageParam, LlmClient } from './llm.js';
-import { TOOL_DEFINITIONS, catalogToolDefinition, runTool, type HandoffReason, type ToolContext, type ToolEffects } from './tools.js';
+import { QUOTE_FORM_TOOL, TOOL_DEFINITIONS, catalogToolDefinition, runTool, type HandoffReason, type ToolContext, type ToolEffects } from './tools.js';
 import { checkReply, promisesHandoff } from './validate.js';
 
 /** Etiqueta de cada foto del catálogo que se le muestra al modelo tras una búsqueda. */
@@ -38,6 +38,8 @@ export interface BrainResult {
   catalogs?: { catalogId: string; title: string }[];
   /** Opciones para tocar debajo del último mensaje. */
   options?: string[];
+  /** Mandar el formulario de cotización de WhatsApp después del texto. */
+  quoteForm?: boolean;
   usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number };
   iterations: number;
   stopReason: string | null;
@@ -62,7 +64,12 @@ export async function runBrainTurn(params: {
 }): Promise<BrainResult> {
   const config = { ...DEFAULT_BRAIN_CONFIG, ...params.config };
   // enviar_catalogo solo existe si el negocio permite que el bot mande catálogos.
-  const tools = params.tools.catalogDocs?.length ? [...TOOL_DEFINITIONS, catalogToolDefinition(params.tools.catalogDocs)] : TOOL_DEFINITIONS;
+  // enviar_formulario_cotizacion, solo en WhatsApp con el formulario publicado.
+  const tools = [
+    ...TOOL_DEFINITIONS,
+    ...(params.tools.catalogDocs?.length ? [catalogToolDefinition(params.tools.catalogDocs)] : []),
+    ...(params.tools.quoteForm ? [QUOTE_FORM_TOOL] : []),
+  ];
   const messages = [...params.messages];
   const effects: ToolEffects = { handoff: null, photos: [] };
   const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
@@ -196,6 +203,8 @@ export async function runBrainTurn(params: {
       ...(effects.catalogs?.length ? { catalogs: effects.catalogs } : {}),
       // Con un pase a asesor no se ofrecen opciones: el bot ya no va a contestar.
       ...(effects.options?.length && !effects.handoff ? { options: effects.options } : {}),
+      // El formulario sale aunque el bot derive: sus respuestas le llegan al asesor.
+      ...(effects.quoteForm ? { quoteForm: true } : {}),
       usage,
       iterations,
       stopReason,

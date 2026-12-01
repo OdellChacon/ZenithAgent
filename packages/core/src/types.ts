@@ -146,6 +146,18 @@ export interface ParsedEvent {
   /** Tarjetas de contacto que compartió el cliente (`kind = 'message'`). */
   sharedContacts?: { name: string; phones: string[] }[];
   /**
+   * WhatsApp: pedido que el cliente mandó desde el carrito del catálogo de Meta. `retailerId`
+   * es el código del producto en ese catálogo.
+   */
+  order?: { catalogId: string; items: { retailerId: string; quantity: number }[]; note?: string };
+  /**
+   * WhatsApp: producto del catálogo de Meta del que habla el cliente (tocó "Enviar mensaje" en
+   * un producto o mandó el producto al chat).
+   */
+  product?: { retailerId: string; catalogId?: string; title?: string };
+  /** WhatsApp: respuestas de un formulario (Flow) que llenó el cliente. */
+  form?: { token: string | null; fields: Record<string, string> };
+  /**
    * `kind = 'contact'`: un contacto de la agenda de la app WhatsApp Business (coexistencia).
    * add = se agregó o se editó; remove = se borró (no trae nombre).
    */

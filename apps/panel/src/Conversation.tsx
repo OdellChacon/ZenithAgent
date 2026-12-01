@@ -8,6 +8,7 @@ import { TagEditor } from './tags';
 import { TemplateComposer } from './TemplateComposer';
 import { Avatar, Icon, Ticks } from './ui';
 import { playSound } from './sounds';
+import { ClipboardList, ExternalLink } from 'lucide-react';
 
 const WINDOW_MS = 24 * 3_600_000;
 
@@ -178,6 +179,10 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
           )}
         </span>
       )}
+      {m.order && !m.deletedAt && <span className="msg-tag">Pedido desde el carrito de WhatsApp</span>}
+      {m.product && !m.deletedAt && <span className="msg-tag">Escribió desde un producto del catálogo de WhatsApp</span>}
+      {m.formReply && !m.deletedAt && <span className="msg-tag">Llenó el formulario</span>}
+      {m.catalogCart && !m.deletedAt && <span className="msg-tag">Con el catálogo de WhatsApp (carrito)</span>}
       {m.commentReply && (
         <span className="msg-tag" title={m.commentReply.commentText}>
           Respuesta por privado a su comentario{m.commentReply.commentText ? `: «${m.commentReply.commentText.slice(0, 80)}»` : ''}
@@ -210,6 +215,18 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
         <CustomerMedia m={m} />
       ) : (
         <p>{m.body}</p>
+      )}
+      {m.link && !m.deletedAt && (
+        <a className="msg-link" href={m.link.url} target="_blank" rel="noopener noreferrer" title={m.link.url}>
+          <ExternalLink aria-hidden="true" size={14} />
+          {m.link.button}
+        </a>
+      )}
+      {m.quoteForm && !m.deletedAt && (
+        <span className="msg-link" title="Formulario de cotización">
+          <ClipboardList aria-hidden="true" size={14} />
+          Pedir cotización
+        </span>
       )}
       {m.options && !m.deletedAt && (
         <div className="msg-options" aria-label="Opciones que el cliente puede tocar">
@@ -580,6 +597,23 @@ export function Conversation({
             >
               {Icon.clip}
             </button>
+            {data.quoteForm && (
+              <button
+                className="icon-btn attach"
+                type="button"
+                disabled={busy || !canWrite}
+                onClick={() =>
+                  void act(
+                    () => api.sendQuoteForm(id, crypto.randomUUID()),
+                    'Formulario de cotización enviado. Cuando el cliente lo llene, sus datos llegan como mensaje.',
+                  )
+                }
+                aria-label="Mandar el formulario de cotización"
+                title="Mandar el formulario de cotización"
+              >
+                <ClipboardList aria-hidden="true" />
+              </button>
+            )}
             <div className="composer-body">
               {file && (
                 <span className="chip attach-chip">

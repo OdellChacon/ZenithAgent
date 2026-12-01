@@ -15,6 +15,9 @@ import {
   renderTemplateBody,
   createWhatsAppTemplate,
   uploadTemplateSample,
+  createWhatsAppFlow,
+  quoteFlowJson,
+  QUOTE_FLOW,
   type ApprovedTemplate,
   type NewTemplate,
   WHATSAPP_AUDIO_MIME_TYPES,
@@ -379,15 +382,29 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           [req.params.id],
         )
       ).rows[0];
-      return { conv, messages, handoff };
+      // WhatsApp: el número tiene el formulario de cotización publicado (el asesor puede mandarlo).
+      const quoteForm =
+        conv.channel === 'whatsapp' &&
+        Boolean(
+          (
+            await c.query(
+              `SELECT 1 FROM conversations cv JOIN channel_accounts ca ON ca.id = cv.channel_account_id
+                WHERE cv.id = $1 AND ca.wa_quote_flow_id IS NOT NULL AND ca.wa_quote_flow_status = 'published'`,
+              [req.params.id],
+            )
+          ).rowCount,
+        );
+      return { conv, messages, handoff, quoteForm };
     });
     if (!data) return err(reply, 404, 'not_found', 'Conversación no encontrada');
-    const { conv, messages, handoff } = data;
+    const { conv, messages, handoff, quoteForm } = data;
     return {
       id: conv.id,
       mode: conv.mode,
       status: conv.status,
       channel: conv.channel,
+      /** WhatsApp: el asesor puede mandar el formulario de cotización. */
+      quoteForm,
       contact: {
         id: conv.contact_id,
         name: conv.contact_name ?? 'Cliente sin nombre',
@@ -444,8 +461,17 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           Array.isArray(m.attachments) && m.attachments.length > 1 && m.attachments[0]?.carousel
             ? (m.attachments as { productImageId?: string; title?: string }[]).flatMap((a) => (a.productImageId ? [{ imageId: a.productImageId, title: a.title ?? '' }] : []))
             : null,
+        // Productos mostrados con el catálogo de Meta de WhatsApp (con carrito).
+        catalogCart: Array.isArray(m.attachments) && m.attachments[0]?.catalog === true,
         // Opciones para tocar que el bot puso debajo del mensaje (botones o lista).
         options: Array.isArray(m.attachments) && Array.isArray(m.attachments[0]?.options) ? (m.attachments[0].options as string[]) : null,
+        // WhatsApp: botón de enlace, formulario de cotización enviado o llenado, pedido del
+        // carrito y producto del catálogo del que habla el cliente.
+        link: Array.isArray(m.attachments) && m.attachments[0]?.link ? (m.attachments[0].link as { url: string; button: string }) : null,
+        quoteForm: Array.isArray(m.attachments) && m.attachments[0]?.quoteForm === true,
+        formReply: Array.isArray(m.attachments) && Boolean(m.attachments[0]?.form),
+        order: Array.isArray(m.attachments) && m.attachments[0]?.order ? { items: ((m.attachments[0].order as { items?: unknown[] }).items ?? []).length } : null,
+        product: Array.isArray(m.attachments) && m.attachments[0]?.product ? { name: String((m.attachments[0].product as { name?: string }).name ?? '') } : null,
         // Reacción del cliente a este mensaje (emoji), si la dejó.
         reaction: m.customer_reaction ?? null,
         // Mensaje que citó el cliente al responder (p. ej. una foto del bot).
@@ -1639,9 +1665,16 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           quality_checked_at: Date | null;
           messaging_limit: string | null;
           messaging_limit_at: Date | null;
+          wa_catalog_id: string | null;
+          wa_catalog_cart: boolean;
+          wa_quote_flow_id: string | null;
+          wa_quote_flow_status: string | null;
+          wa_quote_flow_errors: string[];
+          wa_quote_flow_at: Date | null;
         }>(
           `SELECT id, channel, display_name, disconnected_at, disconnect_reason, history_status, history_progress, on_biz_app, connected_at,
-                  token_expires_at, credentials_invalid_at, credentials_error, quality_rating, quality_checked_at, messaging_limit, messaging_limit_at
+                  token_expires_at, credentials_invalid_at, credentials_error, quality_rating, quality_checked_at, messaging_limit, messaging_limit_at,
+                  wa_catalog_id, wa_catalog_cart, wa_quote_flow_id, wa_quote_flow_status, wa_quote_flow_errors, wa_quote_flow_at
              FROM channel_accounts WHERE status = 'active' ORDER BY connected_at`,
         )
       ).rows,
@@ -1702,6 +1735,13 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
           expiresAt: r.token_expires_at ? r.token_expires_at.toISOString() : null,
         },
         history: r.history_status ? { status: r.history_status, progress: r.history_progress ?? 0 } : null,
+        /** WhatsApp: catálogo de Meta conectado y si el bot muestra los productos con carrito. */
+        catalog: r.channel === 'whatsapp' ? { id: r.wa_catalog_id, cart: r.wa_catalog_cart } : null,
+        /** WhatsApp: formulario de cotización creado en Meta. */
+        quoteForm:
+          r.channel === 'whatsapp' && r.wa_quote_flow_id
+            ? { id: r.wa_quote_flow_id, status: r.wa_quote_flow_status, errors: r.wa_quote_flow_errors, at: r.wa_quote_flow_at?.toISOString() ?? null }
+            : null,
         coexistence: r.on_biz_app,
         connectedAt: r.connected_at.toISOString(),
       })),
@@ -2255,6 +2295,162 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
     if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Comentario no encontrado');
     const { rowCount } = await tenant(req, (c) => c.query(`UPDATE social_comments SET status = 'ignored' WHERE id = $1 AND status IN ('new', 'failed')`, [req.params.id]));
     if (!rowCount) return err(reply, 409, 'already_replied', 'Ese comentario ya no está pendiente');
+    return { ok: true };
+  });
+
+  // ---------------------------------------------------------------- catálogo y formulario de WhatsApp
+
+  /** Número de WhatsApp con su cuenta de negocio y token, para hablar con Meta. */
+  async function whatsappAccount(c: PoolClient, id: string): Promise<{ error: string } | { error?: undefined; id: string; wabaId: string; token: string; graph: { graphApiVersion: string; graphBaseUrl?: string; fetch?: typeof fetch } }> {
+    const g = deps.graph;
+    if (!g) return { error: 'El servidor no tiene configurado el acceso a Meta.' };
+    const acc = (
+      await c.query<{ id: string; waba_id: string | null; credentials_enc: Buffer | null }>(
+        `SELECT id, waba_id, credentials_enc FROM channel_accounts WHERE id = $1 AND channel = 'whatsapp' AND status = 'active'`,
+        [id],
+      )
+    ).rows[0];
+    if (!acc) return { error: 'Ese número de WhatsApp no está conectado' };
+    if (!acc.waba_id || !acc.credentials_enc) return { error: 'Al número le falta la cuenta de WhatsApp Business: vuelva a conectarlo.' };
+    let token = '';
+    try {
+      token = (JSON.parse(decryptCredentials(acc.credentials_enc, g.masterKey, acc.id)) as { accessToken?: string }).accessToken ?? '';
+    } catch {
+      token = '';
+    }
+    if (!token) return { error: 'No se pudieron leer las credenciales del número: vuelva a conectarlo.' };
+    return {
+      id: acc.id,
+      wabaId: acc.waba_id,
+      token,
+      graph: { graphApiVersion: g.graphApiVersion, ...(g.graphBaseUrl ? { graphBaseUrl: g.graphBaseUrl } : {}), ...(g.fetch ? { fetch: g.fetch } : {}) },
+    };
+  }
+
+  /**
+   * Catálogo de Meta del número (se conecta en el Administrador de comercio de Meta) y si el bot
+   * muestra los productos con él (con carrito) en vez del carrusel de fotos.
+   */
+  app.put<{ Params: { id: string } }>('/api/v1/channels/:id/catalog', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede cambiar esto');
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Cuenta no encontrada');
+    const parsed = z
+      .object({
+        catalogId: z
+          .string()
+          .trim()
+          .regex(/^\d{1,30}$/, 'El id del catálogo son solo números (se ve en el Administrador de comercio de Meta)')
+          .nullable(),
+        cart: z.boolean(),
+      })
+      .strict()
+      .safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    const { catalogId, cart } = parsed.data;
+    if (cart && !catalogId) return err(reply, 400, 'invalid_input', 'Para mostrar los productos con carrito, primero escribe el id del catálogo');
+    const { rowCount } = await tenant(req, (c) =>
+      c.query(`UPDATE channel_accounts SET wa_catalog_id = $2, wa_catalog_cart = $3 WHERE id = $1 AND channel = 'whatsapp' AND status = 'active'`, [
+        req.params.id,
+        catalogId,
+        cart,
+      ]),
+    );
+    if (!rowCount) return err(reply, 404, 'not_found', 'Ese número de WhatsApp no está conectado');
+    return { ok: true };
+  });
+
+  /**
+   * Crea en Meta el formulario de cotización del número y lo publica. Si ya había uno, se crea
+   * otro (Meta no deja editar uno publicado) y el bot pasa a usar el nuevo.
+   */
+  app.post<{ Params: { id: string } }>('/api/v1/channels/:id/quote-form', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede crear el formulario');
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Cuenta no encontrada');
+    const acc = await tenant(req, (c) => whatsappAccount(c, req.params.id));
+    if (acc.error !== undefined) return err(reply, 409, 'unavailable', acc.error);
+    const stamp = now().toISOString().slice(0, 16).replace('T', ' ');
+    let created;
+    try {
+      created = await createWhatsAppFlow(acc.graph, acc.token, acc.wabaId, {
+        name: `${QUOTE_FLOW.name} ${stamp}`,
+        categories: ['LEAD_GENERATION'],
+        json: quoteFlowJson('Déjanos tus datos y un asesor te envía la cotización por este chat.'),
+        publish: true,
+      });
+    } catch (e) {
+      return err(reply, 502, 'platform_error', `WhatsApp no aceptó el formulario: ${(e as Error).message}`);
+    }
+    const status = created.published ? 'published' : 'draft';
+    await tenant(req, (c) =>
+      c.query(
+        `UPDATE channel_accounts SET wa_quote_flow_id = $2, wa_quote_flow_status = $3, wa_quote_flow_errors = $4, wa_quote_flow_at = now() WHERE id = $1`,
+        [acc.id, created.id, status, created.errors],
+      ),
+    );
+    return { id: created.id, status, errors: created.errors };
+  });
+
+  /** El asesor manda el formulario de cotización al cliente (WhatsApp). */
+  app.post<{ Params: { id: string } }>('/api/v1/conversations/:id/quote-form', async (req, reply) => {
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Conversación no encontrada');
+    const parsed = z.object({ clientId: z.string().uuid().optional() }).strict().safeParse(req.body ?? {});
+    if (!parsed.success) return err(reply, 400, 'invalid_input', 'Datos inválidos');
+    const clientId = parsed.data.clientId ?? randomUUID();
+    const u = user(req);
+    const text = 'Toca el botón para dejar tus datos y te preparamos la cotización.';
+    const result = await tenant(req, async (c) => {
+      const conv = await loadConversation(c, req.params.id);
+      if (!conv) return { error: 'not_found' as const };
+      if (conv.assigned_user_id !== u.userId) return { error: 'not_assigned' as const };
+      if (!conv.recipient) return { error: 'no_recipient' as const };
+      if (conv.channel !== 'whatsapp') return { error: 'channel_unsupported' as const };
+      const window = windowState({ channel: conv.channel, lastInboundAt: conv.last_inbound_at, now: now(), author: 'agent' });
+      if (!agentCanWrite(conv.channel, window)) return { error: 'window_closed' as const, channel: conv.channel };
+      const flow = (
+        await c.query<{ wa_quote_flow_id: string | null; wa_quote_flow_status: string | null }>(
+          `SELECT ca.wa_quote_flow_id, ca.wa_quote_flow_status FROM conversations cv JOIN channel_accounts ca ON ca.id = cv.channel_account_id WHERE cv.id = $1`,
+          [conv.id],
+        )
+      ).rows[0];
+      if (!flow?.wa_quote_flow_id || flow.wa_quote_flow_status !== 'published') return { error: 'no_form' as const };
+      const key = outboundIdempotencyKey(conv.id, clientId, `agent-quote-form:${u.userId}`);
+      const existing = await findOutboundByKey(c, key);
+      if (existing.rows[0]) return { id: existing.rows[0].id, duplicate: true };
+      const message = await c.query<{ id: string }>(
+        `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, attachments, sent_by_user_id)
+         VALUES ($1, $2, 'out', 'agent', 'text', $3, $4, $5) RETURNING id`,
+        [u.tenantId, conv.id, text, JSON.stringify([{ quoteForm: true }]), u.userId],
+      );
+      const outbound = await c.query<{ id: string }>(
+        `INSERT INTO outbound_messages (tenant_id, conversation_id, message_id, idempotency_key, channel, payload)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [u.tenantId, conv.id, message.rows[0]!.id, key, conv.channel, JSON.stringify({ kind: 'form', flowId: flow.wa_quote_flow_id, text, to: conv.recipient, author: 'agent' })],
+      );
+      await c.query('UPDATE conversations SET updated_at = now() WHERE id = $1', [conv.id]);
+      return { id: outbound.rows[0]!.id, duplicate: false };
+    });
+    if ('error' in result) {
+      switch (result.error) {
+        case 'not_found':
+          return err(reply, 404, 'not_found', 'Conversación no encontrada');
+        case 'not_assigned':
+          return err(reply, 409, 'not_assigned', 'Toma la conversación antes de responder');
+        case 'no_recipient':
+          return err(reply, 409, 'no_recipient', 'No se encontró el destinatario de esta conversación');
+        case 'channel_unsupported':
+          return err(reply, 400, 'invalid_input', 'El formulario solo existe en WhatsApp');
+        case 'window_closed':
+          return err(reply, 409, 'window_closed', windowClosedMessage(result.channel));
+        case 'no_form':
+          return err(reply, 409, 'no_form', 'Este número todavía no tiene el formulario de cotización publicado (WhatsApp → Formulario de cotización)');
+      }
+    }
+    if (!result.duplicate) {
+      await deps.enqueueOutbound(u.tenantId, [result.id]);
+      await deps.publish(u.tenantId, { type: 'message.new', conversationId: req.params.id, direction: 'out', author: 'agent' });
+    }
     return { ok: true };
   });
 

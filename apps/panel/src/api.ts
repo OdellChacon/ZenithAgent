@@ -78,8 +78,20 @@ export interface Message {
   story: { kind: 'reply' | 'mention'; url?: string } | null;
   /** Respuesta privada a un comentario de Instagram. */
   commentReply: { commentText: string } | null;
-  /** Carrusel de productos (Messenger e Instagram): las fotos en orden, con su nombre. */
+  /** Carrusel de productos: las fotos en orden, con su nombre. */
   carousel?: { imageId: string; title: string }[] | null;
+  /** WhatsApp: los productos se mostraron con el catálogo de Meta (con carrito). */
+  catalogCart?: boolean;
+  /** WhatsApp: el enlace del mensaje salió como botón. */
+  link?: { url: string; button: string } | null;
+  /** WhatsApp: se mandó el formulario de cotización. */
+  quoteForm?: boolean;
+  /** WhatsApp: respuestas del cliente a un formulario. */
+  formReply?: boolean;
+  /** WhatsApp: pedido del carrito del catálogo. */
+  order?: { items: number } | null;
+  /** WhatsApp: producto del catálogo del que habla el cliente. */
+  product?: { name: string } | null;
   /** Mensaje que citó el cliente al responder; body null si se borró. */
   replyTo: {
     id: string;
@@ -97,6 +109,8 @@ export interface ConversationDetail {
   mode: 'bot' | 'human';
   status: string;
   channel: string;
+  /** WhatsApp: el número tiene el formulario de cotización publicado. */
+  quoteForm?: boolean;
   /** `username`: nombre de usuario de WhatsApp (el cliente puede no compartir su número). */
   contact: { id: string; name: string; phone: string | null; username: string | null; tags: string[] };
   assignedTo: { id: string; name: string } | null;
@@ -188,6 +202,10 @@ export interface ChannelStatus {
   quality: { rating: 'GREEN' | 'YELLOW' | 'RED' | 'NA'; label: string; checkedAt: string | null } | null;
   /** Conversaciones por día que permite Meta. */
   messagingLimit: { limit: string; label: string; at: string | null } | null;
+  /** WhatsApp: catálogo de Meta del número y si el bot muestra los productos con carrito. */
+  catalog?: { id: string | null; cart: boolean } | null;
+  /** WhatsApp: formulario de cotización creado en Meta. */
+  quoteForm?: { id: string; status: 'published' | 'draft' | null; errors: string[]; at: string | null } | null;
   connectedAt: string;
 }
 
@@ -460,6 +478,9 @@ export const api = {
   ignoreComment: (id: string) => request<{ ok: true }>('POST', `/comments/${id}/ignore`),
   welcome: (accountId: string) => request<MessengerWelcome>('GET', `/channels/${accountId}/welcome`),
   setWelcome: (accountId: string, w: { getStarted: boolean; greeting: string; menu: string[] }) => request<{ ok: true }>('PUT', `/channels/${accountId}/welcome`, w),
+  setWhatsAppCatalog: (accountId: string, c: { catalogId: string | null; cart: boolean }) => request<{ ok: true }>('PUT', `/channels/${accountId}/catalog`, c),
+  createQuoteForm: (accountId: string) => request<{ id: string; status: 'published' | 'draft'; errors: string[] }>('POST', `/channels/${accountId}/quote-form`),
+  sendQuoteForm: (conversationId: string, clientId: string) => request<{ ok: true }>('POST', `/conversations/${conversationId}/quote-form`, { clientId }),
   referrals: (channel: string, days = 30) => request<ReferralSummary>('GET', `/referrals?channel=${channel}&days=${days}`),
   tiktokSignup: () => request<TikTokSignup>('GET', '/channels/tiktok/signup'),
   tiktokStart: () => request<{ url?: string; simulated?: boolean; state?: string }>('POST', '/channels/tiktok/start'),

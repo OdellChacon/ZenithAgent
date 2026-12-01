@@ -291,6 +291,26 @@
   .carousel .card-text span { opacity: .7; font-size: 12px; }
   .carousel .card button { border: 0; border-top: 1px solid rgba(127,127,127,.25); background: transparent; color: #0a7cff; font: inherit; font-size: 13px; font-weight: 600; padding: 8px; cursor: pointer; }
   .carousel .card button:hover { background: rgba(127,127,127,.12); }
+  /* WhatsApp: botón de enlace, productos con carrito y formulario. */
+  .wa-action { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 6px; padding: 8px 10px; border-top: 1px solid rgba(127,127,127,.25);
+               color: #027eb5; font-weight: 600; text-decoration: none; background: transparent; border-left: 0; border-right: 0; border-bottom: 0; width: 100%; font: inherit; cursor: pointer; }
+  .wa-action:disabled { opacity: .55; cursor: default; }
+  .products { display: grid; gap: 6px; margin: 6px 0 2px; }
+  .products .prod { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; background: rgba(127,127,127,.1); font-size: 13px; }
+  .products .prod b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .products .prod button { border: 0; border-radius: 999px; width: 24px; height: 24px; background: #fff; cursor: pointer; font: inherit; font-weight: 700; }
+  .products .prod .ask { width: auto; padding: 0 8px; font-size: 11.5px; color: #027eb5; }
+  .products .qty { min-width: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+  .wa-form { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.45); z-index: 50; }
+  .wa-form form { width: min(360px, 92vw); max-height: 86vh; overflow: auto; background: #fff; color: #111; border-radius: 14px; padding: 16px; display: grid; gap: 10px; }
+  .wa-form h3 { margin: 0; font-size: 16px; }
+  .wa-form label { display: grid; gap: 4px; font-size: 12.5px; color: #555; }
+  .wa-form input, .wa-form select, .wa-form textarea { font: inherit; font-size: 14px; padding: 8px 10px; border: 1px solid #ccc; border-radius: 8px; color: #111; background: #fff; }
+  .wa-form .note { margin: 0; font-size: 13.5px; color: #333; }
+  .wa-form .row { display: flex; gap: 8px; justify-content: flex-end; }
+  .wa-form .row button { border: 0; border-radius: 999px; padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+  .wa-form .send { background: #00a884; color: #fff; }
+  .wa-form .err { color: #c62828; font-size: 12.5px; margin: 0; }
   .welcome { display: grid; gap: 10px; justify-items: center; text-align: center; padding: 10px 24px; color: var(--muted-app, #65676b); font-size: 13px; }
   .welcome p { margin: 0; }
   .welcome button { border: 0; border-radius: 18px; background: #0a7cff; color: #fff; font: inherit; font-weight: 600; padding: 8px 22px; cursor: pointer; }
@@ -617,6 +637,26 @@
               + `<span class="doc-dl" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
               + `</a>${caption}<div class="doc-foot">${stamp}</div></div></div>`;
           }
+        } else if (g.link) {
+          // WhatsApp: texto con un botón que abre el enlace.
+          html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls}"${style}>${formatText(g.text, s === 'wa')}${stamp}`
+            + `<a class="wa-action" href="${escape(g.link.url)}" target="_blank" rel="noopener">↗ ${escape(g.link.label)}</a></div></div>`;
+        } else if (g.form) {
+          // WhatsApp: formulario que se abre con el botón.
+          html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls}"${style}>${formatText(g.text, s === 'wa')}${stamp}`
+            + `<button type="button" class="wa-action" data-form="${escape(g.id)}"${g.answered ? ' disabled' : ''}>☰ ${escape(g.form.cta)}</button></div></div>`;
+        } else if (g.products) {
+          // WhatsApp: productos del catálogo con carrito (+ / −) y "Preguntar" por uno.
+          const cart = g.cart || {};
+          const rows = g.products.items.map((code) => `<div class="prod"><b title="${escape(code)}">Producto ${escape(code)}</b>`
+            + `<button type="button" class="ask" data-ask="${escape(code)}" data-for="${escape(g.id)}">Preguntar</button>`
+            + `<button type="button" data-cart="-" data-code="${escape(code)}" data-for="${escape(g.id)}" aria-label="Quitar uno">−</button>`
+            + `<span class="qty">${cart[code] || 0}</span>`
+            + `<button type="button" data-cart="+" data-code="${escape(code)}" data-for="${escape(g.id)}" aria-label="Agregar uno">+</button></div>`).join('');
+          const total = Object.values(cart).reduce((n, q) => n + q, 0);
+          html += `<div${lineId(g, side)} class="line ${side}">${slot}<div class="${cls}"${style}>${g.products.header ? `<b>${escape(g.products.header)}</b><br>` : ''}${formatText(g.text, s === 'wa')}`
+            + `<div class="products">${rows}</div>${stamp}`
+            + `<button type="button" class="wa-action" data-order="${escape(g.id)}"${total ? '' : ' disabled'}>🛒 Enviar pedido${total ? ` (${total})` : ''}</button></div></div>`;
         } else if (g.cards && g.cards.length) {
           // Carrusel de productos: tarjetas con foto, nombre, detalle y botones.
           const cards = g.cards.map((c, ci) => `<div class="card">${c.image ? `<img src="${escape(c.image)}" alt="${escape(c.title)}" loading="lazy">` : ''}`
@@ -875,7 +915,8 @@
         if (m.note) { state.messages.push({ kind: 'system', text: m.text, at: m.at }); save(); renderChat(); return; }
         // Al responder el bot, los mensajes anteriores del cliente ya llegaron.
         state.messages.forEach((x) => { if (x.kind === 'customer' && x.status === 'sent') x.status = 'delivered'; });
-        state.messages.push({ id: m.id, kind: 'bot', text: m.text, at: m.at, ...(m.image ? { image: m.image } : {}), ...(m.file ? { file: m.file } : {}), ...(m.buttons ? { buttons: m.buttons } : {}), ...(m.cards ? { cards: m.cards } : {}) });
+        state.messages.push({ id: m.id, kind: 'bot', text: m.text, at: m.at, ...(m.image ? { image: m.image } : {}), ...(m.file ? { file: m.file } : {}), ...(m.buttons ? { buttons: m.buttons } : {}), ...(m.cards ? { cards: m.cards } : {}),
+          ...(m.link ? { link: m.link } : {}), ...(m.products ? { products: m.products } : {}), ...(m.form ? { form: m.form } : {}) });
         save(); setBusy(-pending); renderChat();
       } catch { /* evento malformado: se ignora */ }
     };
@@ -923,6 +964,87 @@
       body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', text, channel: channel(), ...(quote ? { replyTo: quote.id } : {}), ...(referral ? { referral } : {}) }),
     }));
   });
+
+  // WhatsApp: carrito del catálogo (+ / −), pedido, pregunta por un producto y formulario.
+  $('chat').addEventListener('click', (e) => {
+    const t = e.target.closest && e.target.closest('[data-cart],[data-order],[data-ask],[data-form]');
+    if (!t || t.disabled) return;
+    const name = state.name || 'Cliente de prueba';
+    if (t.dataset.cart) {
+      const m = state.messages.find((x) => x.id === t.dataset.for);
+      if (!m) return;
+      m.cart = m.cart || {};
+      m.cart[t.dataset.code] = Math.max(0, (m.cart[t.dataset.code] || 0) + (t.dataset.cart === '+' ? 1 : -1));
+      save(); renderChat();
+      return;
+    }
+    if (t.dataset.order) {
+      const m = state.messages.find((x) => x.id === t.dataset.order);
+      const items = Object.entries((m && m.cart) || {}).filter(([, q]) => q > 0).map(([retailerId, quantity]) => ({ retailerId, quantity }));
+      if (!m || !items.length) return;
+      m.cart = {};
+      const text = `🛒 Pedido: ${items.map((i) => `${i.quantity} × ${i.retailerId}`).join(', ')}`;
+      const msg = { id: 'c' + Date.now(), kind: 'customer', text, at: new Date().toISOString(), status: 'sending' };
+      void deliver(msg, () => fetch('/api/sim/order', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ from: state.number, name, catalogId: m.products.catalogId, items }),
+      }));
+      return;
+    }
+    if (t.dataset.ask) {
+      const m = state.messages.find((x) => x.id === t.dataset.for);
+      const input = $('input');
+      const text = input.value.trim() || '¿Tienen disponible este producto?';
+      input.value = ''; autosize(); toggleComposer();
+      const msg = { id: 'c' + Date.now(), kind: 'customer', text: `[Producto ${t.dataset.ask}] ${text}`, at: new Date().toISOString(), status: 'sending' };
+      void deliver(msg, () => fetch('/api/send', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ from: state.number, name, text, channel: channel(), product: { catalogId: m.products.catalogId, retailerId: t.dataset.ask } }),
+      }));
+      return;
+    }
+    if (t.dataset.form) openForm(state.messages.find((x) => x.id === t.dataset.form));
+  });
+
+  /** Dibuja el formulario de WhatsApp a partir de sus campos y manda las respuestas. */
+  function openForm(m) {
+    if (!m || !m.form) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'wa-form';
+    const fields = m.form.fields.map((f, i) => {
+      if (f.kind === 'note') return `<p class="note">${escape(f.label)}</p>`;
+      const req = f.required ? ' required' : '';
+      const label = `${escape(f.label)}${f.required ? '' : ' (opcional)'}`;
+      if (f.kind === 'choice') return `<label>${label}<select name="${escape(f.name)}"${req}><option value="">Elegir…</option>${f.options.map((o) => `<option value="${escape(o.id)}">${escape(o.title)}</option>`).join('')}</select></label>`;
+      if (f.kind === 'area') return `<label>${label}<textarea name="${escape(f.name)}" rows="3" maxlength="600"${req}></textarea></label>`;
+      return `<label>${label}<input name="${escape(f.name)}" ${f.kind === 'number' ? 'inputmode="decimal" pattern="[0-9.,]*"' : ''} maxlength="80"${req}${i === 1 ? ' autofocus' : ''}></label>`;
+    }).join('');
+    wrap.innerHTML = `<form><h3>${escape(m.form.title)}</h3>${fields}<p class="err" hidden></p><div class="row"><button type="button" class="cancel">Cancelar</button><button type="submit" class="send">Enviar</button></div></form>`;
+    document.body.appendChild(wrap);
+    const form = wrap.querySelector('form');
+    wrap.querySelector('.cancel').addEventListener('click', () => wrap.remove());
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const answers = {};
+      new FormData(form).forEach((v, k) => { answers[k] = String(v); });
+      const res = await fetch('/api/sim/flow-reply', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', flowId: m.form.flowId, token: m.form.token, replyTo: m.id, answers }),
+      });
+      if (!res.ok) {
+        const err = wrap.querySelector('.err');
+        err.textContent = ((await res.json().catch(() => null)) || {}).error?.message || 'No se pudo enviar';
+        err.hidden = false;
+        return;
+      }
+      wrap.remove();
+      m.answered = true;
+      const shown = m.form.fields.filter((f) => f.name && answers[f.name]).map((f) => `${f.label}: ${f.options ? (f.options.find((o) => o.id === answers[f.name]) || {}).title || answers[f.name] : answers[f.name]}`).join('\n');
+      state.messages.push({ id: 'c' + Date.now(), kind: 'customer', text: `📝 Formulario enviado\n${shown}`, at: new Date().toISOString(), status: 'sent' });
+      save(); renderChat();
+      setBusy(1);
+    });
+  }
 
   // Toque de un botón de plantilla: llega al negocio como respuesta de botón, no como texto.
   $('chat').addEventListener('click', (e) => {

@@ -526,3 +526,83 @@ describe('simulador: Messenger e Instagram', () => {
     expect(app.botMessages.at(-1)).toMatchObject({ text: 'Su cotización', file: { name: 'cotizacion.pdf', kind: 'document' } });
   });
 });
+
+describe('simulador: carrusel, enlace, carrito y formulario de WhatsApp', () => {
+  function sim() {
+    const sent: unknown[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).startsWith('https://bot.test/')) return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { headers: { 'content-type': 'image/jpeg' } });
+      sent.push(JSON.parse(String(init?.body)));
+      return new Response('{}');
+    });
+    const app = buildSimulator({ gatewayUrl: 'http://localhost:3000', metaAppSecret: SECRET, phoneNumberId: PHONE, fetch: fetcher, statusDelayMs: 0, metaUsersFile: null });
+    const graph = (body: Record<string, unknown>) =>
+      app.inject({ method: 'POST', url: `/v27.0/${PHONE}/messages`, headers: { authorization: 'Bearer t' }, payload: { messaging_product: 'whatsapp', to: '584141234567', ...body } });
+    return { app, sent, graph };
+  }
+  const card = (i: number, buttons: number) => ({
+    card_index: i,
+    type: 'cta_url',
+    header: { type: 'image', image: { link: `https://bot.test/${i}.jpg` } },
+    body: { text: `*Producto ${i}*\n60x60` },
+    action: { buttons: Array.from({ length: buttons }, (_, n) => ({ type: 'quick_reply', quick_reply: { id: `msg:Opción ${n}`, title: `Opción ${n}` } })) },
+  });
+
+  it('carrusel: valida botones parejos y fotos; el toque llega como respuesta con su id', async () => {
+    const { app, sent, graph } = sim();
+    expect((await graph({ type: 'interactive', interactive: { type: 'carousel', body: { text: 'Mira' }, action: { cards: [card(0, 2), card(1, 1)] } } })).statusCode).toBe(400);
+    const ok = await graph({ type: 'interactive', interactive: { type: 'carousel', body: { text: 'Mira' }, action: { cards: [card(0, 2), card(1, 2)] } } });
+    expect(ok.statusCode).toBe(200);
+    expect(app.botMessages.at(-1)!.cards).toEqual([
+      { title: 'Producto 0', subtitle: '60x60', image: 'https://bot.test/0.jpg', buttons: [{ title: 'Opción 0', payload: 'msg:Opción 0' }, { title: 'Opción 1', payload: 'msg:Opción 1' }] },
+      expect.objectContaining({ title: 'Producto 1' }),
+    ]);
+    sent.length = 0;
+    await app.inject({ method: 'POST', url: '/api/send', payload: { from: '584141234567', name: 'Ana', text: 'Opción 0', payload: 'msg:Me interesa: Producto 0' } });
+    const event = parseWhatsAppWebhook(sent.find((b) => JSON.stringify(b).includes('button_reply')) as never)[0];
+    expect(event).toMatchObject({ kind: 'message', text: 'Me interesa: Producto 0' });
+  });
+
+  it('enlace y productos: botón con su url; los códigos que el catálogo no tiene se descartan', async () => {
+    const { app, graph } = sim();
+    await graph({ type: 'interactive', interactive: { type: 'cta_url', body: { text: 'Visítanos' }, action: { name: 'cta_url', parameters: { display_text: 'Ver en la web', url: 'https://moramora.test' } } } });
+    expect(app.botMessages.at(-1)).toMatchObject({ text: 'Visítanos', link: { url: 'https://moramora.test', label: 'Ver en la web' } });
+    const list = (ids: string[]) =>
+      graph({ type: 'interactive', interactive: { type: 'product_list', header: { type: 'text', text: 'Para ti' }, body: { text: 'Toca' }, action: { catalog_id: '44', sections: [{ product_items: ids.map((product_retailer_id) => ({ product_retailer_id })) }] } } });
+    expect((await list(['NOMETA-1'])).statusCode).toBe(400);
+    expect((await list(['SKU-1', 'NOMETA-2'])).statusCode).toBe(200);
+    expect(app.botMessages.at(-1)!.products).toEqual({ catalogId: '44', header: 'Para ti', items: ['SKU-1'] });
+  });
+
+  it('formulario: se crea como en Meta, se manda y sus respuestas vuelven como nfm_reply', async () => {
+    const { app, sent, graph } = sim();
+    const { quoteFlowJson, QUOTE_FLOW, formResponseText } = await import('@zenith/channel-whatsapp');
+    const create = (json: unknown, name = 'Cotización') =>
+      app.inject({ method: 'POST', url: '/v27.0/900100/flows', headers: { authorization: 'Bearer t' }, payload: { name, categories: ['LEAD_GENERATION'], flow_json: JSON.stringify(json), publish: true } });
+    const bad = (await create({ version: '7.3', screens: [{ id: 'A', terminal: false, layout: { children: [{ type: 'TextBody', text: 'x' }] } }] }, 'Malo')).json();
+    expect(bad.validation_errors).toHaveLength(1);
+    const flow = (await create(quoteFlowJson('Déjanos tus datos'))).json();
+    expect(flow.validation_errors).toEqual([]);
+    const send = (id: string) =>
+      graph({
+        type: 'interactive',
+        interactive: { type: 'flow', body: { text: 'Toca el botón' }, action: { name: 'flow', parameters: { flow_message_version: '3', flow_id: id, flow_cta: QUOTE_FLOW.cta, flow_token: QUOTE_FLOW.token, flow_action: 'navigate', flow_action_payload: { screen: QUOTE_FLOW.screen } } } },
+      });
+    expect((await send(bad.id)).statusCode).toBe(400); // quedó en borrador
+    expect((await send(flow.id)).statusCode).toBe(200);
+    const form = app.botMessages.at(-1)!.form!;
+    expect(form.fields.filter((f) => f.kind !== 'note').map((f) => f.name)).toEqual(['nombre', 'producto', 'metros', 'uso', 'ciudad', 'comentarios']);
+    sent.length = 0;
+    const base = { from: '584141234567', name: 'Ana', flowId: flow.id, token: form.token };
+    expect((await app.inject({ method: 'POST', url: '/api/sim/flow-reply', payload: { ...base, answers: { nombre: 'Ana' } } })).statusCode).toBe(400);
+    await app.inject({ method: 'POST', url: '/api/sim/flow-reply', payload: { ...base, answers: { nombre: 'Ana', producto: 'Arbor', ciudad: 'Táriba', uso: 'piso' } } });
+    const [event] = parseWhatsAppWebhook(sent.find((b) => JSON.stringify(b).includes('nfm_reply')) as never);
+    expect(event!.text).toBe(formResponseText(JSON.stringify({ flow_token: 'cotizacion', nombre: 'Ana', producto: 'Arbor', uso: 'piso', ciudad: 'Táriba' }))!.text);
+  });
+
+  it('pedido del carrito: llega como mensaje "order" con los códigos y cantidades', async () => {
+    const { app, sent } = sim();
+    await app.inject({ method: 'POST', url: '/api/sim/order', payload: { from: '584141234567', name: 'Ana', catalogId: '44', items: [{ retailerId: 'SKU-1', quantity: 2 }] } });
+    expect(parseWhatsAppWebhook(sent[0] as never)[0]).toMatchObject({ order: { catalogId: '44', items: [{ retailerId: 'SKU-1', quantity: 2 }] } });
+  });
+});

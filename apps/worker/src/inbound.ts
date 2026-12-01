@@ -318,16 +318,48 @@ async function storeMessage(
     event.story?.kind === 'mention'
       ? 'story_mention'
       : (event.media?.[0]?.type ?? (event.location ? 'location' : event.sharedContacts ? 'contacts' : 'text'));
-  const body = event.location ? locationText(event.location) : event.sharedContacts ? contactsText(event.sharedContacts) : (event.text ?? null);
+  let body = event.location ? locationText(event.location) : event.sharedContacts ? contactsText(event.sharedContacts) : (event.text ?? null);
   // Historias de Instagram: la respuesta a una historia del negocio o la mención en la del cliente.
   const story = event.story ? [{ story: event.story }] : [];
-  const attachments = event.location
+  let attachments: unknown[] = event.location
     ? [{ location: event.location }]
     : event.sharedContacts
       ? [{ contacts: event.sharedContacts }]
       : event.media?.length
         ? [...event.media, ...story]
         : story;
+  // Catálogo de Meta (WhatsApp): el pedido del carrito o el producto del que habla, con el nombre
+  // del producto (el catálogo de Meta usa como id el código del producto o su id en la tienda).
+  if (event.order || event.product) {
+    const codes = event.order ? event.order.items.map((i) => i.retailerId) : [event.product!.retailerId];
+    const names = new Map(
+      (
+        await client.query<{ sku: string; name: string; id: string }>(
+          `SELECT DISTINCT ON (code) code AS sku, name, id FROM (
+             SELECT COALESCE(nullif(btrim(sku), ''), external_id) AS code, name, id, synced_at FROM products WHERE active) p
+            WHERE code = ANY($1::text[]) ORDER BY code, synced_at DESC`,
+          [codes],
+        )
+      ).rows.map((r) => [r.sku, r]),
+    );
+    if (event.order) {
+      const items = event.order.items.map((i) => ({ ...i, name: names.get(i.retailerId)?.name ?? null, productId: names.get(i.retailerId)?.id ?? null }));
+      body = [
+        '🛒 Pedido desde el catálogo',
+        ...items.map((i) => `- ${i.quantity} × ${i.name ?? `producto ${i.retailerId}`}`),
+        ...(event.order.note ? [`Nota: ${event.order.note}`] : []),
+      ].join('\n');
+      attachments = [{ order: { catalogId: event.order.catalogId, items, ...(event.order.note ? { note: event.order.note } : {}) } }];
+    } else {
+      const p = event.product!;
+      const known = names.get(p.retailerId);
+      const name = known?.name ?? p.title ?? `producto ${p.retailerId}`;
+      // Lo que escribió el cliente, con el producto al que se refiere para el bot y el asesor.
+      body = event.text && !event.text.startsWith('Producto') ? `[Sobre el producto «${name}»] ${event.text}` : `Me interesa este producto: ${name}`;
+      attachments = [{ product: { retailerId: p.retailerId, name, productId: known?.id ?? null } }];
+    }
+  }
+  if (event.form) attachments = [{ form: event.form }];
   // Si cita un mensaje, se guarda cuál, siempre que sea de una conversación de este mismo cliente.
   const inserted = await client.query<{ id: string }>(
     `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, attachments, external_message_id, created_at, reply_to_message_id)

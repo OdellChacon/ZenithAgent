@@ -1,7 +1,13 @@
 import { decryptCredentials, TIKTOK_MAX_MESSAGES_PER_WINDOW, windowState, type Channel, type OutboundJobData } from '@zenith/core';
 import {
+  BUTTON_TEXT_PREFIX,
+  QUOTE_FLOW,
+  sendWhatsAppCarousel,
+  sendWhatsAppFlow,
   sendWhatsAppImage,
   sendWhatsAppInteractive,
+  sendWhatsAppLink,
+  sendWhatsAppProducts,
   sendWhatsAppMedia,
   sendWhatsAppTemplate,
   sendWhatsAppText,
@@ -65,7 +71,19 @@ export type OutboundPayload =
    * Carrusel de productos (Messenger e Instagram): una tarjeta por producto con su foto, nombre,
    * detalle y botones. Al tocar un botón, al bot le llega el texto del botón.
    */
-  | { kind: 'carousel'; items: CarouselItem[]; to: string; author: Author };
+  | { kind: 'carousel'; items: CarouselItem[]; to: string; author: Author }
+  /**
+   * Texto con un botón que abre un enlace (WhatsApp). En los otros canales sale como texto con
+   * el enlace al final.
+   */
+  | { kind: 'link'; text: string; url: string; button: string; to: string; author: Author }
+  /**
+   * Productos del catálogo de Meta con carrito (WhatsApp). Si Meta no encuentra ninguno en el
+   * catálogo, sale `fallback` (el carrusel con las fotos) para que el cliente igual los vea.
+   */
+  | { kind: 'products'; catalogId: string; header: string; text: string; retailerIds: string[]; fallback?: CarouselItem[]; to: string; author: Author }
+  /** Formulario de WhatsApp (Flow) ya publicado: hoy, el de cotización. */
+  | { kind: 'form'; flowId: string; text: string; to: string; author: Author };
 
 export interface CarouselItem {
   productImageId: string;
@@ -115,7 +133,13 @@ interface ChannelSender {
   template(to: string, t: { name: string; language: string; bodyParams: string[]; headerImageId?: string }): Promise<SendResult>;
   options(to: string, text: string, options: string[]): Promise<SendResult>;
   carousel?(to: string, cards: CarouselCard[]): Promise<SendResult>;
+  link?(to: string, text: string, url: string, button: string): Promise<SendResult>;
+  products?(to: string, p: { catalogId: string; header: string; text: string; retailerIds: string[] }): Promise<SendResult>;
+  form?(to: string, flowId: string, text: string): Promise<SendResult>;
 }
+
+/** Errores de Meta por productos que no están en el catálogo (no se arreglan reintentando). */
+const isCatalogMiss = (r: SendFailure) => !r.retryable && !r.authError;
 
 function whatsappSender(config: WhatsAppSendConfig): ChannelSender {
   return {
@@ -131,6 +155,22 @@ function whatsappSender(config: WhatsAppSendConfig): ChannelSender {
     template: (to, t) => sendWhatsAppTemplate(config, to, t),
     options: (to, text, options) =>
       sendWhatsAppInteractive(config, to, { body: text, options: options.map((title, i) => ({ id: `opcion:${i + 1}`, title })) }),
+    // Las tarjetas traen botones "postback" con el texto para el bot en el payload (msg:…).
+    carousel: (to, cards) =>
+      sendWhatsAppCarousel(config, to, {
+        body: cards.length > 1 ? 'Desliza para ver las opciones 👉' : 'Mira esta opción',
+        cards: cards.map((c) => ({
+          imageUrl: c.imageUrl ?? '',
+          body: [`*${c.title}*`, c.subtitle].filter(Boolean).join('\n'),
+          buttons: (c.buttons ?? []).flatMap((b) =>
+            b.type === 'postback' ? [{ id: b.payload.startsWith(BUTTON_TEXT_PREFIX) ? b.payload : `${BUTTON_TEXT_PREFIX}${b.title}`, title: b.title }] : [],
+          ),
+        })),
+      }),
+    link: (to, text, url, button) => sendWhatsAppLink(config, to, { body: text, url, button }),
+    products: (to, p) =>
+      sendWhatsAppProducts(config, to, { catalogId: p.catalogId, header: p.header, body: p.text, sections: [{ title: 'Productos', retailerIds: p.retailerIds }] }),
+    form: (to, flowId, text) => sendWhatsAppFlow(config, to, { flowId, body: text, cta: QUOTE_FLOW.cta, flowToken: QUOTE_FLOW.token, screen: QUOTE_FLOW.screen }),
   };
 }
 
@@ -586,16 +626,50 @@ export async function processOutboundMessage(
     } else if (payload.kind === 'carousel') {
       const imageUrl = deps.productImageUrl;
       if (!sender.carousel || !imageUrl) {
-        await finish('failed', { error: 'el carrusel solo existe en Messenger e Instagram, con la url pública configurada' });
+        await finish('failed', { error: 'el carrusel solo existe en WhatsApp, Messenger e Instagram, con la url pública configurada' });
         return { result: 'failed', reason: 'invalid_message' };
       }
       const cards: CarouselCard[] = payload.items.map((it) => ({
         title: it.title,
         ...(it.subtitle ? { subtitle: it.subtitle } : {}),
         imageUrl: imageUrl(job.tenantId, it.productImageId),
-        buttons: (it.buttons ?? []).map((b) => ({ type: 'postback' as const, title: b.title, payload: `msg:${b.text}` })),
+        buttons: (it.buttons ?? []).map((b) => ({ type: 'postback' as const, title: b.title, payload: `${BUTTON_TEXT_PREFIX}${b.text}` })),
       }));
       res = await sender.carousel(payload.to, cards);
+    } else if (payload.kind === 'link') {
+      // Sin botón de enlace (Messenger, Instagram, TikTok): el enlace va en el texto.
+      res = sender.link ? await sender.link(payload.to, payload.text, payload.url, payload.button) : await sender.text(payload.to, `${payload.text}\n${payload.url}`);
+    } else if (payload.kind === 'products') {
+      if (!sender.products) {
+        await finish('failed', { error: 'los productos del catálogo de Meta solo existen en WhatsApp' });
+        return { result: 'failed', reason: 'invalid_message' };
+      }
+      res = await sender.products(payload.to, payload);
+      const imageUrl = deps.productImageUrl;
+      if (!res.ok && isCatalogMiss(res) && payload.fallback && payload.fallback.length >= 2 && sender.carousel && imageUrl) {
+        // Meta no encontró los productos en su catálogo: se muestran con el carrusel de fotos.
+        res = await sender.carousel(
+          payload.to,
+          payload.fallback.map((it) => ({
+            title: it.title,
+            ...(it.subtitle ? { subtitle: it.subtitle } : {}),
+            imageUrl: imageUrl(job.tenantId, it.productImageId),
+            buttons: (it.buttons ?? []).map((b) => ({ type: 'postback' as const, title: b.title, payload: `${BUTTON_TEXT_PREFIX}${b.text}` })),
+          })),
+        );
+      } else if (!res.ok && isCatalogMiss(res) && payload.fallback?.length === 1) {
+        // Uno solo: va la foto con su nombre.
+        const only = payload.fallback[0]!;
+        const media = await resolveProductImage(deps, job.tenantId, claimed.channel_account_id, only.productImageId, sender);
+        if (!media.ok) return await mediaFailed(media);
+        res = await sender.media(payload.to, { mediaType: 'image', id: media.mediaId, caption: only.title });
+      }
+    } else if (payload.kind === 'form') {
+      if (!sender.form) {
+        await finish('failed', { error: 'los formularios solo existen en WhatsApp' });
+        return { result: 'failed', reason: 'invalid_message' };
+      }
+      res = await sender.form(payload.to, payload.flowId, payload.text);
     } else {
       res = await sender.text(payload.to, payload.text);
     }

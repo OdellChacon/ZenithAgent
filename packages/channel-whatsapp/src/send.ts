@@ -311,3 +311,203 @@ export async function sendWhatsAppTemplate(config: WhatsAppSendConfig, to: strin
     },
   });
 }
+
+/**
+ * Carrusel de WhatsApp (mensaje interactivo "carousel", documentación de Meta revisada el
+ * 01/12/2026): de 2 a 10 tarjetas con foto (por url pública) y un texto opcional de 160
+ * caracteres (hasta 2 saltos de línea), y un texto general obligatorio de 1024. Cada tarjeta
+ * lleva botones de respuesta rápida (título de 20) y todas tienen que tener la misma cantidad.
+ */
+export const WHATSAPP_CAROUSEL = { minCards: 2, maxCards: 10, body: 1024, cardBody: 160, buttonTitle: 20, buttonId: 256 };
+
+export interface WhatsAppCarouselCard {
+  imageUrl: string;
+  body?: string;
+  buttons: { id: string; title: string }[];
+}
+
+const isHttpUrl = (u: string) => /^https?:\/\/\S+$/i.test(u);
+
+/** Recorta el texto de una tarjeta: 160 caracteres y como mucho 2 saltos de línea. */
+function cardBody(text: string): string {
+  const lines = text
+    .trim()
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const joined = [...lines.slice(0, 2), lines.slice(2).join(' ')].filter(Boolean).join('\n');
+  return joined.slice(0, WHATSAPP_CAROUSEL.cardBody).trim();
+}
+
+export async function sendWhatsAppCarousel(config: WhatsAppSendConfig, to: string, message: { body: string; cards: WhatsAppCarouselCard[] }): Promise<SendResult> {
+  checkRecipient(to);
+  const L = WHATSAPP_CAROUSEL;
+  const body = message.body.trim();
+  if (!body) throw new WhatsAppSendError('El mensaje está vacío');
+  if (body.length > L.body) throw new WhatsAppSendError('El mensaje supera el largo máximo');
+  const cards = message.cards.slice(0, L.maxCards);
+  if (cards.length < L.minCards) throw new WhatsAppSendError('El carrusel necesita al menos 2 tarjetas');
+  // Meta pide la misma cantidad de botones en todas las tarjetas: se usa la menor.
+  const buttons = Math.min(...cards.map((c) => c.buttons.filter((b) => b.title.trim()).length));
+  if (buttons < 1) throw new WhatsAppSendError('Cada tarjeta necesita al menos un botón');
+  return sendMessage(config, to, {
+    type: 'interactive',
+    interactive: {
+      type: 'carousel',
+      body: { text: body },
+      action: {
+        cards: cards.map((c, i) => {
+          if (!isHttpUrl(c.imageUrl)) throw new WhatsAppSendError('La foto de la tarjeta debe ser una url');
+          const text = c.body ? cardBody(c.body) : '';
+          return {
+            card_index: i,
+            type: 'cta_url',
+            header: { type: 'image', image: { link: c.imageUrl } },
+            ...(text ? { body: { text } } : {}),
+            action: {
+              buttons: c.buttons
+                .filter((b) => b.title.trim())
+                .slice(0, buttons)
+                .map((b) => ({ type: 'quick_reply', quick_reply: { id: b.id.slice(0, L.buttonId), title: b.title.trim().slice(0, L.buttonTitle) } })),
+            },
+          };
+        }),
+      },
+    },
+  });
+}
+
+/** Botón de enlace (cta_url): texto de 1024, botón de 20 y nota de abajo de 60 (Meta). */
+export const WHATSAPP_LINK = { body: 1024, button: 20, footer: 60 };
+
+export async function sendWhatsAppLink(
+  config: WhatsAppSendConfig,
+  to: string,
+  message: { body: string; url: string; button: string; footer?: string },
+): Promise<SendResult> {
+  checkRecipient(to);
+  const body = message.body.trim();
+  const button = message.button.trim().slice(0, WHATSAPP_LINK.button);
+  if (!body) throw new WhatsAppSendError('El mensaje está vacío');
+  if (body.length > WHATSAPP_LINK.body) throw new WhatsAppSendError('El mensaje supera el largo máximo');
+  if (!button) throw new WhatsAppSendError('Falta el texto del botón');
+  if (!isHttpUrl(message.url) || message.url.length > 2000) throw new WhatsAppSendError('Enlace inválido');
+  const footer = message.footer?.trim().slice(0, WHATSAPP_LINK.footer);
+  return sendMessage(config, to, {
+    type: 'interactive',
+    interactive: {
+      type: 'cta_url',
+      body: { text: body },
+      ...(footer ? { footer: { text: footer } } : {}),
+      action: { name: 'cta_url', parameters: { display_text: button, url: message.url } },
+    },
+  });
+}
+
+/**
+ * Productos del catálogo de Meta (con carrito): uno solo va como "product"; de 2 a 30, como
+ * "product_list" en secciones. El id de cada producto es el que tiene en el catálogo de Meta
+ * (en este sistema, el código del producto). Meta descarta los que no encuentra y falla si no
+ * encuentra ninguno. El largo de los títulos de sección no lo indica Meta: se usa 24, como en
+ * las listas.
+ */
+export const WHATSAPP_PRODUCTS = { maxItems: 30, header: 60, body: 1024, footer: 60, sectionTitle: 24, maxSections: 10 };
+
+export async function sendWhatsAppProducts(
+  config: WhatsAppSendConfig,
+  to: string,
+  message: { catalogId: string; header: string; body: string; footer?: string; sections: { title: string; retailerIds: string[] }[] },
+): Promise<SendResult> {
+  checkRecipient(to);
+  const L = WHATSAPP_PRODUCTS;
+  if (!/^\d{1,30}$/.test(message.catalogId)) throw new WhatsAppSendError('Id del catálogo inválido');
+  const body = message.body.trim();
+  if (!body) throw new WhatsAppSendError('El mensaje está vacío');
+  if (body.length > L.body) throw new WhatsAppSendError('El mensaje supera el largo máximo');
+  const footer = message.footer?.trim().slice(0, L.footer);
+  let left = L.maxItems;
+  const seen = new Set<string>();
+  const sections = message.sections.slice(0, L.maxSections).flatMap((s) => {
+    const ids = s.retailerIds
+      .map((r) => r.trim())
+      .filter((r) => {
+        if (!r || r.length > 100 || seen.has(r)) return false;
+        seen.add(r);
+        return true;
+      })
+      .slice(0, left);
+    left -= ids.length;
+    return ids.length ? [{ title: (s.title.trim() || 'Productos').slice(0, L.sectionTitle), product_items: ids.map((id) => ({ product_retailer_id: id })) }] : [];
+  });
+  const all = sections.flatMap((s) => s.product_items);
+  if (!all.length) throw new WhatsAppSendError('No hay productos para mostrar');
+  if (all.length === 1) {
+    return sendMessage(config, to, {
+      type: 'interactive',
+      interactive: {
+        type: 'product',
+        body: { text: body },
+        ...(footer ? { footer: { text: footer } } : {}),
+        action: { catalog_id: message.catalogId, product_retailer_id: all[0]!.product_retailer_id },
+      },
+    });
+  }
+  return sendMessage(config, to, {
+    type: 'interactive',
+    interactive: {
+      type: 'product_list',
+      header: { type: 'text', text: message.header.trim().slice(0, L.header) || 'Productos' },
+      body: { text: body },
+      ...(footer ? { footer: { text: footer } } : {}),
+      action: { catalog_id: message.catalogId, sections },
+    },
+  });
+}
+
+/**
+ * Formulario de WhatsApp (Flow) ya publicado. `flow_message_version` "3" (Meta). El cliente lo
+ * abre con el botón (30 caracteres, sin emojis) y al enviarlo llega un mensaje "nfm_reply" con
+ * sus respuestas y el `flow_token`.
+ */
+export const WHATSAPP_FLOW_MESSAGE = { body: 1024, cta: 30, header: 60, footer: 60 };
+
+export async function sendWhatsAppFlow(
+  config: WhatsAppSendConfig,
+  to: string,
+  message: { flowId: string; body: string; cta: string; flowToken: string; screen: string; header?: string; footer?: string },
+): Promise<SendResult> {
+  checkRecipient(to);
+  const L = WHATSAPP_FLOW_MESSAGE;
+  if (!/^\d{1,30}$/.test(message.flowId)) throw new WhatsAppSendError('Id del formulario inválido');
+  const body = message.body.trim();
+  if (!body) throw new WhatsAppSendError('El mensaje está vacío');
+  if (body.length > L.body) throw new WhatsAppSendError('El mensaje supera el largo máximo');
+  // Meta pide el botón sin emojis.
+  const cta = message.cta
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .trim()
+    .slice(0, L.cta);
+  if (!cta) throw new WhatsAppSendError('Falta el texto del botón');
+  const header = message.header?.trim().slice(0, L.header);
+  const footer = message.footer?.trim().slice(0, L.footer);
+  return sendMessage(config, to, {
+    type: 'interactive',
+    interactive: {
+      type: 'flow',
+      ...(header ? { header: { type: 'text', text: header } } : {}),
+      body: { text: body },
+      ...(footer ? { footer: { text: footer } } : {}),
+      action: {
+        name: 'flow',
+        parameters: {
+          flow_message_version: '3',
+          flow_id: message.flowId,
+          flow_cta: cta,
+          flow_token: message.flowToken.slice(0, 200),
+          flow_action: 'navigate',
+          flow_action_payload: { screen: message.screen },
+        },
+      },
+    },
+  });
+}

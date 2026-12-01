@@ -8,3 +8,4 @@ export * from './connection.js';
 export * from './catalogs.js';
 export * from './whatsapp-health.js';
 export * from './media-url.js';
+export * from './link-button.js';

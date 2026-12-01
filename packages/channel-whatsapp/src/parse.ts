@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { AccountNotice, DeliveryState, HistoryMessage, MediaRef, MediaType, ParsedEvent } from '@zenith/core';
 import { WHATSAPP_USER_ID_RE } from './send.js';
+import { formResponseText } from './flows.js';
+
+/** Botón propio (carrusel): su id es este prefijo más el texto que le llega al bot. */
+export const BUTTON_TEXT_PREFIX = 'msg:';
 
 /**
  * Esquema mínimo del webhook de WhatsApp Cloud API. Solo se exige lo que se usa; el resto
@@ -79,16 +83,39 @@ const messageSchema = z
       .optional(),
     interactive: z
       .object({
+        type: z.string().optional(),
         button_reply: z.object({ id: z.string(), title: z.string() }).optional(),
         list_reply: z.object({ id: z.string(), title: z.string() }).optional(),
+        // Formulario (Flow) que llenó el cliente: sus respuestas como texto JSON.
+        nfm_reply: z.object({ name: z.string().optional(), body: z.string().optional(), response_json: z.string() }).passthrough().optional(),
+        // Producto del catálogo que el cliente mandó al chat.
+        product: z.object({ retailer_id: z.string().optional(), title: z.string().optional() }).passthrough().optional(),
       })
+      .passthrough()
+      .optional(),
+    // Pedido desde el carrito del catálogo de Meta.
+    order: z
+      .object({
+        catalog_id: z.string().optional(),
+        text: z.string().optional(),
+        product_items: z.array(z.object({ product_retailer_id: z.string().optional(), quantity: z.union([z.number(), z.string()]).optional() }).passthrough()).optional(),
+      })
+      .passthrough()
       .optional(),
     edit: editSchema.optional(),
     revoke: revokeSchema.optional(),
     // Reacción a un mensaje. Sin emoji: el cliente la quitó.
     reaction: z.object({ message_id: z.string().min(1), emoji: z.string().optional() }).passthrough().optional(),
     // Respuesta citando un mensaje (id del citado). También llega en reenvíos, sin id.
-    context: z.object({ id: z.string().optional(), from: z.string().optional() }).passthrough().optional(),
+    // Si el cliente escribe desde un producto del catálogo, trae cuál (referred_product).
+    context: z
+      .object({
+        id: z.string().optional(),
+        from: z.string().optional(),
+        referred_product: z.object({ catalog_id: z.string().optional(), product_retailer_id: z.string().optional() }).passthrough().optional(),
+      })
+      .passthrough()
+      .optional(),
     // Mensaje desde un anuncio "clic para WhatsApp" o una publicación: de dónde llegó el cliente.
     referral: z
       .object({
@@ -359,7 +386,14 @@ function toMessageEvent(msg: WaMessage, phoneNumberId: string, info: ContactInfo
     return { ...base, kind: 'unsupported', unsupportedType: `system:${s.type ?? 'desconocido'}` };
   }
 
-  if (msg.type === 'text' && msg.text) return { ...base, text: msg.text.body };
+  if (msg.type === 'text' && msg.text) {
+    const ref = msg.context?.referred_product;
+    if (ref?.product_retailer_id) {
+      const { replyTo: _, ...rest } = base;
+      return { ...rest, text: msg.text.body, product: { retailerId: ref.product_retailer_id.slice(0, 100), ...(ref.catalog_id ? { catalogId: ref.catalog_id.slice(0, 40) } : {}) } };
+    }
+    return { ...base, text: msg.text.body };
+  }
 
   if (msg.type === 'reaction' && msg.reaction) {
     const { replyTo: _, ...rest } = base;
@@ -376,7 +410,35 @@ function toMessageEvent(msg: WaMessage, phoneNumberId: string, info: ContactInfo
   if (msg.type === 'button' && msg.button) return { ...base, text: msg.button.text };
   if (msg.type === 'interactive' && msg.interactive) {
     const reply = msg.interactive.button_reply ?? msg.interactive.list_reply;
-    if (reply) return { ...base, text: reply.title };
+    // Botones propios (carrusel): el id lleva el texto que le llega al bot.
+    if (reply) return { ...base, text: reply.id.startsWith(BUTTON_TEXT_PREFIX) && reply.id.length > BUTTON_TEXT_PREFIX.length ? reply.id.slice(BUTTON_TEXT_PREFIX.length) : reply.title };
+    const nfm = msg.interactive.nfm_reply;
+    if (nfm) {
+      const form = formResponseText(nfm.response_json);
+      if (form) return { ...base, text: form.text, form: { token: form.token, fields: form.fields } };
+    }
+    const shared = msg.interactive.product;
+    if (shared?.retailer_id) {
+      const title = shared.title?.trim().slice(0, 200);
+      return { ...base, text: title ? `Producto: ${title}` : 'Producto del catálogo', product: { retailerId: shared.retailer_id.slice(0, 100), ...(title ? { title } : {}) } };
+    }
+  }
+
+  if (msg.type === 'order' && msg.order) {
+    const items = (msg.order.product_items ?? []).flatMap((i) => {
+      const quantity = Number(i.quantity ?? 1);
+      const retailerId = i.product_retailer_id?.trim().slice(0, 100);
+      return retailerId && Number.isInteger(quantity) && quantity > 0 ? [{ retailerId, quantity: Math.min(quantity, 100_000) }] : [];
+    });
+    if (items.length) {
+      const note = msg.order.text?.trim().slice(0, 1000);
+      const lines = items.slice(0, 30).map((i) => `- ${i.quantity} × ${i.retailerId}`);
+      return {
+        ...base,
+        text: ['🛒 Pedido desde el catálogo', ...lines, ...(note ? [`Nota: ${note}`] : [])].join('\n'),
+        order: { catalogId: (msg.order.catalog_id ?? '').slice(0, 40), items: items.slice(0, 30), ...(note ? { note } : {}) },
+      };
+    }
   }
 
   // Ubicación: el cliente suele mandarla para un envío o para ver qué tan lejos está la tienda.

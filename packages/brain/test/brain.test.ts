@@ -544,6 +544,20 @@ describe('runBrainTurn', () => {
     expect(JSON.stringify(noPhoto.calls[1]?.messages.at(-1))).toContain('No hay foto de la fachada');
   });
 
+  it('formulario de cotización: solo con la herramienta disponible, y sale aunque el modelo también derive', async () => {
+    const off = scriptedLlm([text('Un asesor le pasa el precio.')]);
+    await runBrainTurn({ ...base, llm: off.llm, messages: customer('¿Precio?'), tools: { catalog: catalog([]), wastePercent: null } });
+    expect(off.calls[0]!.tools?.map((x) => (x as { name?: string }).name)).not.toContain('enviar_formulario_cotizacion');
+
+    const both = scriptedLlm([
+      tool('enviar_formulario_cotizacion', {}),
+      tool('derivar_a_asesor', { motivo: 'precio', resumen: 'Pide precio' }),
+      text('Toque "Pedir cotización" y un asesor le escribe.'),
+    ]);
+    const res = await runBrainTurn({ ...base, llm: both.llm, messages: customer('¿Cuánto cuesta?'), tools: { catalog: catalog([]), wastePercent: null, quoteForm: true } });
+    expect(res).toMatchObject({ outcome: 'handoff', quoteForm: true });
+  });
+
   it('manda un catálogo solo si el negocio lo permite y solo de la lista', async () => {
     const docs = [
       { id: 'cat-griferia', title: 'Grifería 2026', description: 'Llaves y mezcladoras', category: 'Grifería' },

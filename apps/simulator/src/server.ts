@@ -92,7 +92,55 @@ export interface BotMessage {
   cards?: { title: string; subtitle?: string; image?: string; buttons: { title: string; payload: string }[] }[];
   /** Aviso que el cliente ve aparte del chat (por ejemplo, la tienda le contestó un comentario). */
   note?: boolean;
+  /** WhatsApp: botón que abre un enlace. */
+  link?: { url: string; label: string };
+  /** WhatsApp: productos del catálogo de Meta (con carrito). */
+  products?: { catalogId: string; header?: string; items: string[] };
+  /** WhatsApp: formulario (Flow) para llenar dentro del chat. */
+  form?: { flowId: string; cta: string; token: string; title: string; fields: SimFormField[] };
   at: string;
+}
+
+/** Campo de un formulario de WhatsApp, como lo dibuja el simulador. */
+export interface SimFormField {
+  name: string;
+  label: string;
+  kind: 'text' | 'number' | 'area' | 'choice' | 'note';
+  required: boolean;
+  options?: { id: string; title: string }[];
+}
+
+/**
+ * Lee el Flow JSON como lo haría WhatsApp para dibujar el formulario: una pantalla final con
+ * campos y un Footer con la acción "complete". Devuelve los errores que reportaría Meta.
+ */
+export function readSimFlow(json: unknown): { title: string; screen: string; fields: SimFormField[]; payload: Record<string, string> } | { errors: string[] } {
+  const f = json as { version?: unknown; screens?: { id?: string; title?: string; terminal?: boolean; layout?: { children?: Record<string, unknown>[] } }[] };
+  if (typeof f?.version !== 'string' || !/^\d+\.\d+$/.test(f.version)) return { errors: ['Falta la versión del Flow JSON'] };
+  const screen = f.screens?.[0];
+  if (!screen?.id || !screen.layout?.children?.length) return { errors: ['El formulario necesita al menos una pantalla con contenido'] };
+  if (!screen.terminal) return { errors: ['La última pantalla tiene que ser final (terminal)'] };
+  const fields: SimFormField[] = [];
+  let payload: Record<string, string> | null = null;
+  for (const c of screen.layout.children) {
+    const label = typeof c.label === 'string' ? c.label : '';
+    if (label.length > 20 && c.type !== 'Footer') return { errors: [`La etiqueta «${label}» supera los 20 caracteres`] };
+    if (c.type === 'TextBody' && typeof c.text === 'string') fields.push({ name: '', label: c.text, kind: 'note', required: false });
+    else if (c.type === 'TextInput') fields.push({ name: String(c.name), label, kind: c['input-type'] === 'number' ? 'number' : 'text', required: c.required === true });
+    else if (c.type === 'TextArea') fields.push({ name: String(c.name), label, kind: 'area', required: c.required === true });
+    else if (c.type === 'Dropdown') {
+      const options = Array.isArray(c['data-source']) ? (c['data-source'] as { id: string; title: string }[]) : [];
+      if (!options.length) return { errors: [`La lista «${label}» no tiene opciones`] };
+      fields.push({ name: String(c.name), label, kind: 'choice', required: c.required === true, options });
+    } else if (c.type === 'Footer') {
+      const action = c['on-click-action'] as { name?: string; payload?: Record<string, string> } | undefined;
+      if (label.length > 35) return { errors: ['El botón del formulario supera los 35 caracteres'] };
+      if (action?.name !== 'complete') return { errors: ['El botón de la pantalla final tiene que terminar el formulario (complete)'] };
+      payload = action.payload ?? {};
+    }
+  }
+  if (!payload) return { errors: ['La pantalla final necesita un Footer'] };
+  return { title: screen.title ?? 'Formulario', screen: screen.id, fields, payload };
 }
 
 export const SIM_TIKTOK_BUSINESS_ID = 'sim-tiktok-business-777';
@@ -131,6 +179,8 @@ const sendSchema = z.object({
   iceBreaker: z.boolean().optional(),
   /** Botón con payload propio (carrusel, botón Empezar, menú de Messenger). */
   payload: z.string().trim().min(1).max(1000).optional(),
+  /** WhatsApp: el cliente escribe desde un producto del catálogo ("Enviar mensaje" en el producto). */
+  product: z.object({ catalogId: z.string().regex(/^\d{1,30}$/), retailerId: z.string().trim().min(1).max(100) }).optional(),
   referral: referralSchema.optional(),
   channel: channelSchema,
 });
@@ -221,6 +271,66 @@ const graphBodySchema = z.discriminatedUnion('type', [
         type: z.literal('button'),
         body: z.object({ text: z.string().min(1).max(1024) }),
         action: z.object({ buttons: z.array(z.object({ type: z.literal('reply'), reply: z.object({ id: z.string().min(1).max(256), title: z.string().min(1).max(20) }) })).min(1).max(3) }),
+      }),
+      // Carrusel: de 2 a 10 tarjetas con foto por url y respuestas rápidas (Meta).
+      z.object({
+        type: z.literal('carousel'),
+        body: z.object({ text: z.string().min(1).max(1024) }),
+        action: z.object({
+          cards: z
+            .array(
+              z.object({
+                card_index: z.number().int().min(0),
+                type: z.literal('cta_url'),
+                header: z.object({ type: z.literal('image'), image: z.object({ link: z.string().url() }) }),
+                body: z.object({ text: z.string().min(1).max(160) }).optional(),
+                action: z.object({
+                  buttons: z.array(z.object({ type: z.literal('quick_reply'), quick_reply: z.object({ id: z.string().min(1).max(256), title: z.string().min(1).max(20) }) })).min(1),
+                }),
+              }),
+            )
+            .min(2)
+            .max(10),
+        }),
+      }),
+      z.object({
+        type: z.literal('cta_url'),
+        body: z.object({ text: z.string().min(1).max(1024) }),
+        footer: z.object({ text: z.string().min(1).max(60) }).optional(),
+        action: z.object({ name: z.literal('cta_url'), parameters: z.object({ display_text: z.string().min(1).max(20), url: z.string().url() }) }),
+      }),
+      z.object({
+        type: z.literal('product'),
+        body: z.object({ text: z.string().min(1).max(1024) }).optional(),
+        footer: z.object({ text: z.string().min(1).max(60) }).optional(),
+        action: z.object({ catalog_id: z.string().regex(/^\d+$/), product_retailer_id: z.string().min(1) }),
+      }),
+      z.object({
+        type: z.literal('product_list'),
+        header: z.object({ type: z.literal('text'), text: z.string().min(1).max(60) }),
+        body: z.object({ text: z.string().min(1).max(1024) }),
+        footer: z.object({ text: z.string().min(1).max(60) }).optional(),
+        action: z.object({
+          catalog_id: z.string().regex(/^\d+$/),
+          sections: z.array(z.object({ title: z.string().max(24).optional(), product_items: z.array(z.object({ product_retailer_id: z.string().min(1) })).min(1) })).min(1).max(10),
+        }),
+      }),
+      z.object({
+        type: z.literal('flow'),
+        header: z.object({ type: z.literal('text'), text: z.string().min(1).max(60) }).optional(),
+        body: z.object({ text: z.string().min(1).max(1024) }),
+        footer: z.object({ text: z.string().min(1).max(60) }).optional(),
+        action: z.object({
+          name: z.literal('flow'),
+          parameters: z.object({
+            flow_message_version: z.literal('3'),
+            flow_id: z.string().regex(/^\d+$/),
+            flow_cta: z.string().min(1).max(30),
+            flow_token: z.string().optional(),
+            flow_action: z.enum(['navigate', 'data_exchange']).optional(),
+            flow_action_payload: z.object({ screen: z.string().min(1) }).optional(),
+          }),
+        }),
       }),
       z.object({
         type: z.literal('list'),
@@ -316,6 +426,8 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
   const bus = new EventEmitter();
   bus.setMaxListeners(100);
   const botMessages: BotMessage[] = [];
+  /** Formularios de WhatsApp creados (id → nombre, Flow JSON y si está publicado). */
+  const flows = new Map<string, { name: string; json: unknown; published: boolean }>();
   const pageId = deps.pageId ?? SIM_PAGE_ID;
   const instagramId = deps.instagramId ?? SIM_INSTAGRAM_ID;
   /** Clientes de Messenger e Instagram (PSID o IGSID → canal y nombre), para estados y perfil. */
@@ -405,7 +517,7 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     if (!parsed.success) {
       return reply.code(400).send({ error: { code: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Datos inválidos' } });
     }
-    const { from, name, text, button, replyTo, channel, story, iceBreaker, payload, referral } = parsed.data;
+    const { from, name, text, button, replyTo, channel, story, iceBreaker, payload, referral, product } = parsed.data;
     const id = channel === 'whatsapp' ? `wamid.SIM${Date.now()}${++seq}` : `m_SIM${Date.now()}${++seq}`;
     inbound.set(id, from);
     if (channel === 'tiktok') {
@@ -457,6 +569,22 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
         ...(referral?.source === 'ad' ? { referral: metaReferral(referral) } : {}),
       };
       return sendCustomerWebhook(reply, from, name, id, button ? { postback: { title: text, payload: text, mid: id } } : message, channel);
+    }
+    // Botón de una tarjeta del carrusel: respuesta rápida con su id.
+    if (payload) {
+      return sendCustomerWebhook(reply, from, name, id, {
+        type: 'interactive',
+        context: { from: deps.phoneNumberId, id: replyTo ?? `wamid.SIMCAROUSEL${seq}` },
+        interactive: { type: 'button_reply', button_reply: { id: payload, title: text } },
+      });
+    }
+    // Pregunta desde un producto del catálogo: el texto trae el producto en el contexto.
+    if (product) {
+      return sendCustomerWebhook(reply, from, name, id, {
+        type: 'text',
+        text: { body: text },
+        context: { from: deps.phoneNumberId, id: `wamid.SIMPRODUCT${seq}`, referred_product: { catalog_id: product.catalogId, product_retailer_id: product.retailerId } },
+      });
     }
     const content = button
       ? { type: 'button', button: { text, payload: text } }
@@ -975,6 +1103,46 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     if (mediaRef && !media.has(mediaRef.id)) {
       return reply.code(400).send({ error: { code: 131053, message: 'Id de archivo desconocido' } });
     }
+    if (body.type === 'interactive' && body.interactive.type === 'carousel') {
+      const counts = new Set(body.interactive.action.cards.map((c) => c.action.buttons.length));
+      if (counts.size > 1) return reply.code(400).send({ error: { code: 131009, message: 'Todas las tarjetas tienen que tener la misma cantidad de botones' } });
+      // Como Meta: descarga cada foto por su url.
+      for (const card of body.interactive.action.cards) {
+        const res = await doFetch(card.header.image.link).catch(() => null);
+        const type = res?.headers.get('content-type') ?? '';
+        if (!res || res.status !== 200 || !/^image\/(jpeg|png)/.test(type)) {
+          return reply.code(400).send({ error: { code: 131053, message: `No se pudo descargar la foto de la tarjeta ${card.card_index + 1}` } });
+        }
+      }
+    }
+    if (body.type === 'interactive' && body.interactive.type === 'product_list') {
+      const total = body.interactive.action.sections.reduce((n, s) => n + s.product_items.length, 0);
+      if (total > 30) return reply.code(400).send({ error: { code: 131009, message: 'Hasta 30 productos' } });
+    }
+    // Productos que el catálogo simulado no tiene (código que empieza con "NOMETA"): como Meta,
+    // se descartan; si no queda ninguno, falla.
+    if (body.type === 'interactive' && (body.interactive.type === 'product' || body.interactive.type === 'product_list')) {
+      const ids =
+        body.interactive.type === 'product'
+          ? [body.interactive.action.product_retailer_id]
+          : body.interactive.action.sections.flatMap((s) => s.product_items.map((p) => p.product_retailer_id));
+      if (!ids.some((r) => !r.startsWith('NOMETA'))) {
+        return reply.code(400).send({ error: { code: 131009, message: 'Ninguno de los productos está en el catálogo' } });
+      }
+    }
+    let simForm: BotMessage['form'];
+    if (body.type === 'interactive' && body.interactive.type === 'flow') {
+      const p = body.interactive.action.parameters;
+      const flow = flows.get(p.flow_id);
+      if (!flow) return reply.code(400).send({ error: { code: 131009, message: 'El formulario no existe' } });
+      if (!flow.published) return reply.code(400).send({ error: { code: 131009, message: 'El formulario no está publicado' } });
+      const read = readSimFlow(flow.json);
+      if ('errors' in read) return reply.code(400).send({ error: { code: 131009, message: read.errors[0] } });
+      if (p.flow_action_payload && p.flow_action_payload.screen !== read.screen) {
+        return reply.code(400).send({ error: { code: 131009, message: 'La pantalla no existe en el formulario' } });
+      }
+      simForm = { flowId: p.flow_id, cta: p.flow_cta, token: p.flow_token ?? 'unused', title: read.title, fields: read.fields };
+    }
 
     let text: string;
     let buttons: string[] | undefined;
@@ -1005,11 +1173,11 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
       text = [tpl.header?.format === 'TEXT' ? `*${tpl.header.text}*` : '', rendered, tpl.footer ? `_${tpl.footer}_` : ''].filter(Boolean).join('\n\n');
       buttons = tpl.buttons?.length ? tpl.buttons : undefined;
     } else if (body.type === 'interactive') {
-      text = body.interactive.body.text;
-      buttons =
-        body.interactive.type === 'button'
-          ? body.interactive.action.buttons.map((b) => b.reply.title)
-          : body.interactive.action.sections.flatMap((s) => s.rows.map((r) => r.title));
+      const it = body.interactive;
+      text = it.body?.text ?? '';
+      if ('footer' in it && it.footer) text += `\n\n_${it.footer.text}_`;
+      if (it.type === 'button') buttons = it.action.buttons.map((b) => b.reply.title);
+      if (it.type === 'list') buttons = it.action.sections.flatMap((s) => s.rows.map((r) => r.title));
     } else {
       text = body.type === 'text' ? body.text.body : (mediaRef?.caption ?? '');
     }
@@ -1032,6 +1200,35 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
           }
         : {}),
       ...(buttons ? { buttons } : {}),
+      ...(body.type === 'interactive' && body.interactive.type === 'carousel'
+        ? {
+            cards: body.interactive.action.cards.map((c) => {
+              const [first = '', ...rest] = (c.body?.text ?? '').split('\n');
+              return {
+                title: first.replace(/^\*|\*$/g, ''),
+                ...(rest.length ? { subtitle: rest.join(' ') } : {}),
+                image: c.header.image.link,
+                buttons: c.action.buttons.map((b) => ({ title: b.quick_reply.title, payload: b.quick_reply.id })),
+              };
+            }),
+          }
+        : {}),
+      ...(body.type === 'interactive' && body.interactive.type === 'cta_url'
+        ? { link: { url: body.interactive.action.parameters.url, label: body.interactive.action.parameters.display_text } }
+        : {}),
+      ...(body.type === 'interactive' && body.interactive.type === 'product'
+        ? { products: { catalogId: body.interactive.action.catalog_id, items: [body.interactive.action.product_retailer_id] } }
+        : {}),
+      ...(body.type === 'interactive' && body.interactive.type === 'product_list'
+        ? {
+            products: {
+              catalogId: body.interactive.action.catalog_id,
+              header: body.interactive.header.text,
+              items: body.interactive.action.sections.flatMap((s) => s.product_items.map((p) => p.product_retailer_id)).filter((r) => !r.startsWith('NOMETA')),
+            },
+          }
+        : {}),
+      ...(simForm ? { form: simForm } : {}),
       at: new Date().toISOString(),
     };
     botMessages.push(message);
@@ -1465,6 +1662,91 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     }
     if (status !== 200) return reply.code(502).send({ error: { code: 'gateway_rejected', message: `El gateway respondió ${status}` } });
     return { ok: true, commentId };
+  });
+
+  // ---------------------------------------------------------------- formularios y carrito (WhatsApp)
+
+  /**
+   * Crear un formulario (POST /{waba_id}/flows), como Meta: con flow_json válido y publish, queda
+   * publicado; si el JSON tiene errores, queda en borrador y vuelven en validation_errors.
+   */
+  app.post<{ Params: { version: string; wabaId: string } }>('/:version/:wabaId/flows', async (req, reply) => {
+    if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    const parsed = z
+      .object({ name: z.string().min(1).max(200), categories: z.array(z.string()).min(1), flow_json: z.string().optional(), publish: z.boolean().optional() })
+      .safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 100, message: 'Faltan el nombre o la categoría del formulario' } });
+    if ([...flows.values()].some((f) => f.name === parsed.data.name)) return reply.code(400).send({ error: { code: 100, message: 'Ya existe un formulario con ese nombre' } });
+    let json: unknown = null;
+    try {
+      json = parsed.data.flow_json ? JSON.parse(parsed.data.flow_json) : null;
+    } catch {
+      return reply.code(400).send({ error: { code: 100, message: 'flow_json no es un JSON válido' } });
+    }
+    const read = json ? readSimFlow(json) : { errors: ['Falta el flow_json'] };
+    const errors = 'errors' in read ? read.errors : [];
+    const id = String(9_000_000_000_000 + flows.size + 1);
+    flows.set(id, { name: parsed.data.name, json, published: Boolean(parsed.data.publish) && !errors.length });
+    return { id, success: true, validation_errors: errors.map((message) => ({ error: 'INVALID_PROPERTY', error_type: 'FLOW_JSON_ERROR', message })) };
+  });
+
+  /** El cliente arma un pedido con el carrito y lo manda (mensaje "order"). */
+  app.post('/api/sim/order', async (req, reply) => {
+    const parsed = z
+      .object({
+        from: z.string().regex(/^\d{8,15}$/),
+        name: z.string().trim().min(1).max(60),
+        catalogId: z.string().regex(/^\d{1,30}$/),
+        text: z.string().trim().max(500).optional(),
+        items: z.array(z.object({ retailerId: z.string().trim().min(1).max(100), quantity: z.number().int().min(1).max(999) })).min(1).max(30),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 'invalid_input', message: 'Pedido inválido' } });
+    const { from, name, catalogId, text, items } = parsed.data;
+    const id = `wamid.SIM${Date.now()}${++seq}`;
+    inbound.set(id, from);
+    return sendCustomerWebhook(reply, from, name, id, {
+      type: 'order',
+      order: {
+        catalog_id: catalogId,
+        ...(text ? { text } : {}),
+        product_items: items.map((i) => ({ product_retailer_id: i.retailerId, quantity: i.quantity, item_price: 0, currency: 'USD' })),
+      },
+    });
+  });
+
+  /** El cliente llena el formulario y lo envía (mensaje "nfm_reply" con las respuestas). */
+  app.post('/api/sim/flow-reply', async (req, reply) => {
+    const parsed = z
+      .object({
+        from: z.string().regex(/^\d{8,15}$/),
+        name: z.string().trim().min(1).max(60),
+        flowId: z.string().regex(/^\d+$/),
+        token: z.string().max(200),
+        replyTo: z.string().max(200).optional(),
+        answers: z.record(z.string(), z.string().max(600)),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 'invalid_input', message: 'Respuestas inválidas' } });
+    const { from, name, flowId, token, replyTo, answers } = parsed.data;
+    const flow = flows.get(flowId);
+    const read = flow ? readSimFlow(flow.json) : null;
+    if (!read || 'errors' in read) return reply.code(400).send({ error: { code: 'invalid_input', message: 'El formulario no existe' } });
+    const missing = read.fields.find((f) => f.required && f.name && !answers[f.name]?.trim());
+    if (missing) return reply.code(400).send({ error: { code: 'invalid_input', message: `Falta «${missing.label}»` } });
+    // Como WhatsApp: el payload del botón con ${form.campo} reemplazado por lo que escribió.
+    const response: Record<string, string> = { flow_token: token };
+    for (const [k, v] of Object.entries(read.payload)) {
+      const m = /^\$\{form\.([A-Za-z0-9_]+)\}$/.exec(v);
+      response[k] = m ? (answers[m[1]!] ?? '').trim() : v;
+    }
+    const id = `wamid.SIM${Date.now()}${++seq}`;
+    inbound.set(id, from);
+    return sendCustomerWebhook(reply, from, name, id, {
+      type: 'interactive',
+      context: { from: deps.phoneNumberId, id: replyTo ?? `wamid.SIMFLOW${seq}` },
+      interactive: { type: 'nfm_reply', nfm_reply: { name: 'flow', body: 'Sent', response_json: JSON.stringify(response) } },
+    });
   });
 
   /** Para probar clientes con nombre de usuario: oculta (o vuelve a mostrar) el número de un cliente. */

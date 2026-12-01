@@ -99,7 +99,7 @@ export interface NewTemplate {
   buttons?: string[];
 }
 
-function graphBase(config: GraphConfig): URL {
+export function graphBase(config: GraphConfig): URL {
   if (!GRAPH_VERSION_RE.test(config.graphApiVersion)) throw new WhatsAppTemplatesError('META_GRAPH_API_VERSION debe tener la forma vNN.N');
   const base = new URL(config.graphBaseUrl ?? 'https://graph.facebook.com');
   if (base.protocol !== 'https:' && base.hostname !== 'localhost' && base.hostname !== '127.0.0.1') {
@@ -108,7 +108,7 @@ function graphBase(config: GraphConfig): URL {
   return base;
 }
 
-async function graphJson(config: GraphConfig, url: URL, init: RequestInit): Promise<Record<string, unknown>> {
+export async function graphJson(config: GraphConfig, url: URL, init: RequestInit): Promise<Record<string, unknown>> {
   let res: Response;
   try {
     res = await (config.fetch ?? fetch)(url.toString(), { ...init, signal: AbortSignal.timeout(config.timeoutMs ?? 30_000) });
