@@ -7,7 +7,7 @@ export type Channel = (typeof CHANNELS)[number];
  * history: chats anteriores que Meta manda una sola vez al conectar un número que ya usaba
  * la app (coexistencia). account: aviso sobre la conexión del número (desconexión, etc.).
  */
-export type EventKind = 'message' | 'echo' | 'history' | 'account' | 'contact' | 'status' | 'edit' | 'reaction' | 'template' | 'identity' | 'unsupported';
+export type EventKind = 'message' | 'echo' | 'history' | 'account' | 'contact' | 'status' | 'edit' | 'reaction' | 'template' | 'identity' | 'comment' | 'unsupported';
 
 /** Un mensaje del historial importado. `fromBusiness`: lo mandó el negocio, no el cliente. */
 export interface HistoryMessage {
@@ -118,6 +118,20 @@ export interface ParsedEvent {
    * `channelExternalAccountId` es la WABA.
    */
   template?: { name: string; language: string; event: string; reason?: string; category?: string };
+  /**
+   * Instagram: el mensaje responde a una historia del negocio (`reply`) o es una mención del
+   * negocio en la historia del cliente (`mention`). `url` es el archivo de la historia en Meta.
+   */
+  story?: { kind: 'reply' | 'mention'; url?: string; id?: string };
+  /** `kind = 'comment'`: comentario de un cliente en una publicación de Instagram del negocio. */
+  comment?: {
+    id: string;
+    text: string;
+    parentId?: string;
+    mediaId?: string;
+    mediaType?: string;
+    author: { id?: string; username?: string };
+  };
   /** Tipo original cuando `kind = 'unsupported'` (ej. "location", "reaction"). */
   unsupportedType?: string;
 }

@@ -16,6 +16,8 @@ export interface HistoryMessage {
   replyTo?: QuotedMessage | null;
   /** Reacción del cliente a este mensaje (❤️ a una foto del bot: le gustó ese producto). */
   customerReaction?: string | null;
+  /** Instagram: el mensaje responde a una historia de la tienda, o es una mención en la del cliente. */
+  story?: 'reply' | 'mention' | null;
 }
 
 export interface QuotedMessage {
@@ -84,6 +86,9 @@ export const CATALOG_SENT_PREFIX = '[Catálogo enviado al cliente: ';
  */
 function describeForModel(type: string, body: string | null): string | null {
   const text = body?.trim();
+  if (type === 'story_mention') {
+    return `[El cliente mencionó a la tienda en una historia suya de Instagram${text ? ` y escribió: ${text}` : ''}. Agradécele con naturalidad y ofrécele ayuda.]`;
+  }
   if (type === 'audio' && text) return `[Nota de voz del cliente, transcrita automáticamente:] ${text}`;
   if (type === 'location') {
     const label = text?.replace(/\s*\(-?\d+(?:\.\d+)?, -?\d+(?:\.\d+)?\)\s*$/, '').replace(/^-?\d+(?:\.\d+)?, -?\d+(?:\.\d+)?$/, '');
@@ -128,6 +133,9 @@ export function toModelMessages(
     const role = m.direction === 'in' ? 'user' : 'assistant';
     const blocks: Block[] = [];
     if (m.direction === 'in' && m.replyTo) blocks.push({ type: 'text', text: describeQuote(m.replyTo) });
+    if (m.direction === 'in' && m.story === 'reply') {
+      blocks.push({ type: 'text', text: '[El cliente responde a una historia de la tienda en Instagram (no ves la historia).]' });
+    }
     const described = m.direction === 'in' ? describeForModel(m.type, m.body) : null;
     if (described) {
       blocks.push({ type: 'text', text: described });

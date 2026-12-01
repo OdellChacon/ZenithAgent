@@ -74,6 +74,10 @@ export interface Message {
   reaction: string | null;
   /** Opciones para tocar que el bot puso debajo del mensaje. */
   options: string[] | null;
+  /** Instagram: respondió a una historia del negocio o lo mencionó en la suya. */
+  story: { kind: 'reply' | 'mention'; url?: string } | null;
+  /** Respuesta privada a un comentario de Instagram. */
+  commentReply: { commentText: string } | null;
   /** Mensaje que citó el cliente al responder; body null si se borró. */
   replyTo: {
     id: string;
@@ -152,6 +156,35 @@ export interface ChannelStatus {
   /** Conversaciones por día que permite Meta. */
   messagingLimit: { limit: string; label: string; at: string | null } | null;
   connectedAt: string;
+}
+
+export type { PagesSignupConfig } from './signup';
+import type { PagesSignupConfig } from './signup';
+
+export interface MetaPage {
+  id: string;
+  name: string | null;
+  instagram: { id: string; username: string | null } | null;
+}
+
+export interface SocialComment {
+  id: string;
+  author: string | null;
+  text: string | null;
+  mediaType: string | null;
+  at: string;
+  status: 'new' | 'replied' | 'failed' | 'ignored';
+  canReply: boolean;
+  reply: { text: string; at: string | null; by: string } | null;
+  error: string | null;
+  conversationId: string | null;
+  account: string | null;
+}
+
+export interface CommentsResponse {
+  canManage: boolean;
+  settings: { autoReply: boolean; replyText: string };
+  items: SocialComment[];
 }
 
 export interface NewTemplateInput {
@@ -360,6 +393,20 @@ export const api = {
   },
   contact: (id: string) => request<ContactDetail>('GET', `/contacts/${encodeURIComponent(id)}`),
   channels: () => request<{ items: ChannelStatus[]; templates: TemplateStatus[] }>('GET', '/channels'),
+  metaSignup: () => request<PagesSignupConfig>('GET', '/channels/meta/signup'),
+  metaPages: (userToken: string) => request<{ pages: MetaPage[] }>('POST', '/channels/meta/pages', { userToken }),
+  connectMeta: (userToken: string, pageId: string, instagram: boolean) =>
+    request<{ ok: true; connected: { channel: string; id: string; name: string | null }[]; warnings: string[] }>('POST', '/channels/meta/connect', {
+      userToken,
+      pageId,
+      instagram,
+    }),
+  iceBreakers: (accountId: string) => request<{ items: { question: string; payload: string }[]; max: number; questionMax: number }>('GET', `/channels/${accountId}/ice-breakers`),
+  setIceBreakers: (accountId: string, items: string[]) => request<{ ok: true }>('PUT', `/channels/${accountId}/ice-breakers`, { items }),
+  comments: () => request<CommentsResponse>('GET', '/comments'),
+  setCommentSettings: (s: { autoReply: boolean; replyText: string }) => request<{ ok: true }>('PUT', '/comments/settings', s),
+  replyComment: (id: string, text: string) => request<{ ok: true }>('POST', `/comments/${id}/reply`, { text }),
+  ignoreComment: (id: string) => request<{ ok: true }>('POST', `/comments/${id}/ignore`),
   /** Crea un mensaje predefinido (plantilla) y lo manda a revisión de WhatsApp. */
   createTemplate: (t: NewTemplateInput, image?: File) => {
     const form = new FormData();

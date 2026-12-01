@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   downloadMetaUrl,
+  exchangeLongLivedUserToken,
+  getIceBreakers,
   isMetaCdnUrl,
+  listManagedPages,
+  sendInstagramPrivateReply,
+  setIceBreakers,
   MetaPayloadError,
   parseMetaMessagingWebhook,
   sendMetaAttachment,
@@ -32,6 +37,37 @@ describe('parseMetaMessagingWebhook', () => {
       from: { externalUserId: PSID },
       text: 'Hola, ¿tienen porcelanato?',
     });
+  });
+
+  it('Instagram: respuesta a una historia y mención en la historia del cliente', () => {
+    const [reply] = parseMetaMessagingWebhook(
+      webhook('instagram', IG, [event({ message: { mid: 'm_h1', text: '¿Y ese piso?', reply_to: { story: { url: 'https://lookaside.fbsbx.com/historia', id: 'S1' } } } })]),
+    );
+    expect(reply).toMatchObject({ kind: 'message', text: '¿Y ese piso?', story: { kind: 'reply', url: 'https://lookaside.fbsbx.com/historia', id: 'S1' } });
+    expect(reply).not.toHaveProperty('replyTo');
+    const [mention] = parseMetaMessagingWebhook(
+      webhook('instagram', IG, [event({ message: { mid: 'm_h2', attachments: [{ type: 'story_mention', payload: { url: 'https://lookaside.fbsbx.com/mencion' } }] } })]),
+    );
+    expect(mention).toMatchObject({ kind: 'message', externalMessageId: 'm_h2', story: { kind: 'mention', url: 'https://lookaside.fbsbx.com/mencion' } });
+  });
+
+  it('Instagram: comentarios en publicaciones; los de la propia cuenta y los de Facebook se ignoran', () => {
+    const body = (object: 'instagram' | 'page', from: string) => ({
+      object,
+      entry: [{ id: IG, time: 1764200000, changes: [{ field: 'comments', value: { id: '17890', text: '¿Precio?', from: { id: from, username: 'ana.p' }, media: { id: 'M1', media_product_type: 'REELS' } } }] }],
+    });
+    expect(parseMetaMessagingWebhook(body('instagram', 'IGUSER1'))).toEqual([
+      {
+        channel: 'instagram',
+        channelExternalAccountId: IG,
+        externalEventId: 'comment:17890',
+        kind: 'comment',
+        occurredAt: new Date(1764200000 * 1000).toISOString(),
+        comment: { id: '17890', text: '¿Precio?', mediaId: 'M1', mediaType: 'REELS', author: { id: 'IGUSER1', username: 'ana.p' } },
+      },
+    ]);
+    expect(parseMetaMessagingWebhook(body('instagram', IG))).toEqual([]);
+    expect(parseMetaMessagingWebhook(body('page', 'X'))).toEqual([]);
   });
 
   it('traduce reacciones del cliente (y quitarlas); las de la página se ignoran', () => {
@@ -111,6 +147,54 @@ describe('parseMetaMessagingWebhook', () => {
     const events = parseMetaMessagingWebhook(webhook('page', PAGE, [{ basura: true }, event({ message: { mid: 'm_ok', text: 'hola' } })]));
     expect(events.map((e) => e.externalMessageId)).toEqual(['m_ok']);
     expect(() => parseMetaMessagingWebhook({ object: 'whatsapp_business_account', entry: [] })).toThrow(MetaPayloadError);
+  });
+});
+
+describe('conexión de páginas, preguntas al abrir el chat y respuestas privadas', () => {
+  const graphWith = (responder: (url: URL, init?: RequestInit) => unknown) => {
+    const calls: { url: URL; init?: RequestInit }[] = [];
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      calls.push({ url, ...(init ? { init } : {}) });
+      return new Response(JSON.stringify(responder(url, init)), { status: 200 });
+    });
+    return { config: { graphApiVersion: 'v27.0', fetch: fetchFn }, calls };
+  };
+
+  it('cambia el token corto por uno largo y lista las páginas con su Instagram', async () => {
+    const g = graphWith((url) =>
+      url.pathname.endsWith('/oauth/access_token')
+        ? { access_token: 'LARGO', expires_in: 5183944 }
+        : { data: [{ id: PAGE, name: 'Mora Mora', access_token: 'PAGE-T', instagram_business_account: { id: IG, username: 'moramora' } }, { id: 'no-numero', access_token: 'x' }] },
+    );
+    expect(await exchangeLongLivedUserToken(g.config, { appId: 'A', appSecret: 'S' }, 'CORTO')).toBe('LARGO');
+    expect(Object.fromEntries(g.calls[0]!.url.searchParams)).toEqual({ grant_type: 'fb_exchange_token', client_id: 'A', client_secret: 'S', fb_exchange_token: 'CORTO' });
+    expect(await listManagedPages(g.config, 'LARGO')).toEqual([{ id: PAGE, name: 'Mora Mora', accessToken: 'PAGE-T', instagram: { id: IG, username: 'moramora' } }]);
+    expect(g.calls[1]!.url.searchParams.get('fields')).toContain('instagram_business_account{id,username}');
+  });
+
+  it('lee y guarda las preguntas al abrir el chat de Instagram (platform=instagram) y de Messenger', async () => {
+    const g = graphWith((_url, init) =>
+      init?.method === 'GET' || !init?.method ? { data: [{ call_to_actions: [{ question: '¿Dónde quedan?', payload: 'pregunta:1' }], locale: 'default' }] } : { result: 'success' },
+    );
+    expect(await getIceBreakers(g.config, 'T', 'instagram')).toEqual([{ question: '¿Dónde quedan?', payload: 'pregunta:1' }]);
+    expect(g.calls[0]!.url.searchParams.get('platform')).toBe('instagram');
+    await setIceBreakers(g.config, 'T', 'instagram', [{ question: '¿Hacen envíos?', payload: 'pregunta:1' }]);
+    expect(JSON.parse(String(g.calls[1]!.init!.body))).toEqual({
+      platform: 'instagram',
+      ice_breakers: [{ call_to_actions: [{ question: '¿Hacen envíos?', payload: 'pregunta:1' }], locale: 'default' }],
+    });
+    await setIceBreakers(g.config, 'T', 'messenger', []);
+    expect(g.calls[2]!.init!.method).toBe('DELETE');
+    expect(g.calls[2]!.url.searchParams.has('platform')).toBe(false);
+    await expect(setIceBreakers(g.config, 'T', 'instagram', Array.from({ length: 5 }, (_, i) => ({ question: `P${i}`, payload: '' })))).rejects.toThrow('Hasta 4');
+  });
+
+  it('contesta un comentario por privado con recipient.comment_id', async () => {
+    const g = graphWith(() => ({ recipient_id: '5261', message_id: 'aWdfZ' }));
+    expect(await sendInstagramPrivateReply(g.config, 'T', PAGE, '17890', 'Hola, te escribimos')).toEqual({ recipientId: '5261', messageId: 'aWdfZ' });
+    expect(g.calls[0]!.url.pathname).toBe(`/v27.0/${PAGE}/messages`);
+    expect(JSON.parse(String(g.calls[0]!.init!.body))).toEqual({ recipient: { comment_id: '17890' }, message: { text: 'Hola, te escribimos' } });
   });
 });
 

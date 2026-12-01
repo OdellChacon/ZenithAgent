@@ -21,7 +21,38 @@ export interface SignupResult {
 
 interface FacebookSdk {
   init(opts: { appId: string; autoLogAppEvents: boolean; xfbml: boolean; version: string }): void;
-  login(cb: (res: { authResponse?: { code?: string } | null }) => void, opts: Record<string, unknown>): void;
+  login(cb: (res: { authResponse?: { code?: string; accessToken?: string } | null }) => void, opts: Record<string, unknown>): void;
+}
+
+/** Configuración para conectar la página de Facebook y su Instagram desde el panel. */
+export interface PagesSignupConfig {
+  enabled: boolean;
+  canConnect: boolean;
+  appId?: string;
+  graphApiVersion?: string;
+  configId?: string | null;
+  scopes?: string[];
+  simulated?: { pageId: string } | null;
+}
+
+/**
+ * Inicio de sesión de Meta para conectar páginas: el administrador entra con su cuenta de
+ * Facebook, acepta los permisos y el panel recibe un token corto que el servidor cambia por uno
+ * largo. Con una configuración de Facebook Login for Business se usa esa; si no, los permisos.
+ */
+export async function runPagesLogin(cfg: PagesSignupConfig): Promise<string> {
+  if (!cfg.appId || !cfg.graphApiVersion) throw new Error('Falta la configuración de Meta');
+  const FB = await loadSdk(cfg.appId, cfg.graphApiVersion);
+  return new Promise<string>((resolve, reject) =>
+    FB.login(
+      (res) => {
+        const token = res.authResponse?.accessToken;
+        if (token) resolve(token);
+        else reject(new Error('Se cerró la ventana de Meta sin terminar. Vuelve a intentarlo y acepta los permisos.'));
+      },
+      cfg.configId ? { config_id: cfg.configId } : { scope: (cfg.scopes ?? []).join(','), return_scopes: true },
+    ),
+  );
 }
 
 declare global {

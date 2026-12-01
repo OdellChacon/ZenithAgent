@@ -412,6 +412,51 @@ describe('simulador: Messenger e Instagram', () => {
     expect(event).toMatchObject({ channel: 'messenger', channelExternalAccountId: SIM_PAGE_ID, kind: 'message', from: { externalUserId: '24680135791' }, text: 'Hola' });
   });
 
+  it('Instagram: respuesta a una historia, mención y pregunta al abrir el chat llegan como Meta', async () => {
+    const { app, sent } = setup();
+    const send = (payload: object) => app.inject({ method: 'POST', url: '/api/send', payload: { from: '17840000009', name: 'Laura', channel: 'instagram', ...payload } });
+    await send({ text: '¿Ese piso lo tienen?', story: 'reply' });
+    expect(parseMetaMessagingWebhook(JSON.parse(sent[0]!.body))[0]).toMatchObject({ text: '¿Ese piso lo tienen?', story: { kind: 'reply' } });
+    await send({ text: 'Mención', story: 'mention' });
+    expect(parseMetaMessagingWebhook(JSON.parse(sent[1]!.body))[0]).toMatchObject({ kind: 'message', story: { kind: 'mention' } });
+    await send({ text: '¿Dónde quedan?', iceBreaker: true });
+    expect(parseMetaMessagingWebhook(JSON.parse(sent[2]!.body))[0]).toMatchObject({ kind: 'message', text: '¿Dónde quedan?' });
+  });
+
+  it('Instagram: un comentario llega por webhook y se puede contestar por privado una sola vez', async () => {
+    const { app, sent } = setup();
+    const { commentId } = (await app.inject({ method: 'POST', url: '/api/sim/comment', payload: { from: '17840000010', name: 'Ana Pérez', text: '¿Precio?' } })).json();
+    const [event] = parseMetaMessagingWebhook(JSON.parse(sent[0]!.body));
+    expect(event).toMatchObject({ kind: 'comment', channel: 'instagram', comment: { id: commentId, text: '¿Precio?', author: { username: 'ana.perez' } } });
+    const reply = (text: string) =>
+      app.inject({ method: 'POST', url: `/v27.0/${SIM_PAGE_ID}/messages`, headers: { authorization: 'Bearer T' }, payload: { recipient: { comment_id: commentId }, message: { text } } });
+    expect((await reply('Hola Ana, te escribimos por aquí')).json()).toMatchObject({ recipient_id: '17840000010', message_id: expect.any(String) });
+    expect((await reply('Otra vez')).json().error.code).toBe(10900);
+  });
+
+  it('páginas de quien inicia sesión y preguntas al abrir el chat (messenger_profile)', async () => {
+    const { app } = setup();
+    const auth = { authorization: 'Bearer T' };
+    expect((await app.inject({ method: 'GET', url: '/v27.0/oauth/access_token?grant_type=fb_exchange_token&client_id=a&client_secret=b&fb_exchange_token=c' })).json()).toMatchObject({ access_token: expect.stringMatching(/^SIM-USER-/) });
+    expect((await app.inject({ method: 'GET', url: '/v27.0/me/accounts', headers: auth })).json().data[0]).toMatchObject({ id: SIM_PAGE_ID, instagram_business_account: { id: SIM_INSTAGRAM_ID } });
+    const set = await app.inject({
+      method: 'POST',
+      url: '/v27.0/me/messenger_profile?platform=instagram',
+      headers: auth,
+      payload: { platform: 'instagram', ice_breakers: [{ call_to_actions: [{ question: '¿Dónde quedan?', payload: 'pregunta:1' }], locale: 'default' }] },
+    });
+    expect(set.statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/ice-breakers?channel=instagram' })).json()).toEqual({ items: ['¿Dónde quedan?'] });
+    expect((await app.inject({ method: 'GET', url: '/api/ice-breakers?channel=messenger' })).json()).toEqual({ items: [] });
+    const tooMany = await app.inject({
+      method: 'POST',
+      url: '/v27.0/me/messenger_profile?platform=instagram',
+      headers: auth,
+      payload: { ice_breakers: [{ call_to_actions: Array.from({ length: 5 }, (_, i) => ({ question: `P${i}`, payload: 'x' })), locale: 'default' }] },
+    });
+    expect(tooMany.statusCode).toBe(400);
+  });
+
   it('la foto del cliente de Instagram llega como url que el worker puede bajar', async () => {
     const { app, sent } = setup();
     const boundary = '----sim';

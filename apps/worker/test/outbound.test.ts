@@ -164,6 +164,8 @@ describe.skipIf(!hasDb)('envíos por canal, archivos del asesor y token de Meta'
     ]);
     expect(g.calls[1]!.body).toMatchObject({ recipient: { id: '17840001' }, message: { attachment: { type: 'image', payload: { attachment_id: 'att_9' } } } });
     expect(g.calls[2]!.body).toMatchObject({ message: { text: 'Así queda instalado' } });
+    // Cada parte queda en el mensaje, para enlazar una cita o reacción a la foto.
+    expect((await owner.query('SELECT alt_external_ids FROM messages WHERE id = $1', [p.message])).rows[0].alt_external_ids).toEqual(['ig_out']);
   });
 
   it('un catálogo se sube a WhatsApp una sola vez y después se reutiliza su id', async () => {

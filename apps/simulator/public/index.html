@@ -185,6 +185,7 @@
                   background: var(--in-bg); color: var(--link); box-shadow: var(--bubble-shadow); }
   .quick button:hover { filter: brightness(.97); }
   .quick button:disabled { cursor: default; opacity: .55; }
+  .ice-breakers { margin: auto auto 10px; align-items: stretch; width: 78%; }
   .line.in.has-quick { flex-direction: column; align-items: flex-start; }
   .stamp { float: right; display: inline-flex; align-items: center; gap: 3px; margin: 8px 0 -5px 10px; font-size: 11px; color: var(--stamp); white-space: nowrap; line-height: 1; }
   .out .stamp { color: var(--out-stamp, var(--stamp)); }
@@ -311,6 +312,16 @@
     <label class="meta-line" style="display:flex;gap:8px;align-items:center;cursor:pointer">
       <input id="hide-number" type="checkbox"> Oculta su número (usa nombre de usuario, solo WhatsApp)
     </label>
+
+    <div id="ig-tools" hidden>
+      <div class="label">Instagram</div>
+      <div class="row" style="flex-wrap:wrap;gap:6px">
+        <button type="button" class="ghost" data-ig="reply" title="El cliente responde a una historia de la tienda con lo que esté escrito en la caja">Responder a una historia</button>
+        <button type="button" class="ghost" data-ig="mention" title="El cliente menciona a la tienda en su historia">Mencionar en su historia</button>
+        <button type="button" class="ghost" data-ig="comment" title="El cliente comenta una publicación de la tienda con lo que esté escrito en la caja">Comentar una publicación</button>
+      </div>
+      <div class="meta-line">Escribe en la caja del teléfono y toca un botón.</div>
+    </div>
 
     <div class="label">Estado</div>
     <div class="status"><span id="dot" class="dot"></span><span id="conn">Conectando…</span></div>
@@ -679,9 +690,59 @@
     document.querySelectorAll('[data-theme]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === state.theme)));
     $('number').textContent = '+' + state.number;
     if (document.activeElement !== $('name')) $('name').value = state.name;
+    $('ig-tools').hidden = state.skin !== 'ig';
   }
 
-  function renderAll() { renderChrome(); renderChat(); renderPanel(); }
+  // Instagram: responder a una historia, mencionar a la tienda o comentar una publicación.
+  document.querySelectorAll('[data-ig]').forEach((btn) => btn.addEventListener('click', () => {
+    const kind = btn.dataset.ig;
+    const input = $('input');
+    const text = input.value.trim();
+    const name = state.name || 'Cliente de prueba';
+    if ((kind === 'reply' || kind === 'comment') && !text) { input.focus(); input.placeholder = 'Escribe aquí y vuelve a tocar el botón'; return; }
+    if (kind === 'comment') {
+      // El comentario no se ve en el chat: aparece en el panel (Instagram → Comentarios).
+      input.value = ''; autosize(); toggleComposer();
+      state.messages.push({ kind: 'system', text: `Comentaste en una publicación: «${text}»`, at: new Date().toISOString() });
+      save(); renderChat();
+      void fetch('/api/sim/comment', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: state.number, name, text }) });
+      return;
+    }
+    input.value = ''; autosize(); toggleComposer();
+    const shown = kind === 'mention' ? '📣 Mencionaste a la tienda en tu historia' : `↪ Respondiste a su historia: ${text}`;
+    const msg = { id: 'c' + Date.now(), kind: 'customer', text: shown, at: new Date().toISOString(), status: 'sending' };
+    void deliver(msg, () => fetch('/api/send', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ from: state.number, name, text: text || 'Mención', story: kind, channel: channel() }),
+    }));
+  }));
+
+  // Preguntas al abrir el chat (como Instagram y Messenger): se ven mientras el chat está vacío.
+  async function renderIceBreakers() {
+    const box = document.getElementById('ice-breakers');
+    if (box) box.remove();
+    if (state.skin === 'wa' || state.messages.length) return;
+    let items = [];
+    try { items = (await (await fetch('/api/ice-breakers?channel=' + channel())).json()).items || []; } catch { return; }
+    if (!items.length || state.messages.length) return;
+    const el = document.createElement('div');
+    el.id = 'ice-breakers';
+    el.className = 'quick ice-breakers';
+    el.innerHTML = items.map((q) => `<button type="button" data-ice="${escape(q)}">${escape(q)}</button>`).join('');
+    $('chat').appendChild(el);
+  }
+  $('chat').addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('[data-ice]');
+    if (!b) return;
+    const text = b.dataset.ice;
+    const msg = { id: 'c' + Date.now(), kind: 'customer', text, at: new Date().toISOString(), status: 'sending' };
+    void deliver(msg, () => fetch('/api/send', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ from: state.number, name: state.name || 'Cliente de prueba', text, iceBreaker: true, channel: channel() }),
+    }));
+  });
+
+  function renderAll() { renderChrome(); renderChat(); renderPanel(); void renderIceBreakers(); }
 
   function setBusy(delta) {
     pending = Math.max(0, pending + delta);
@@ -917,7 +978,7 @@
   // Cliente con nombre de usuario: WhatsApp no le muestra su número al negocio.
   function syncUsername() {
     $('hide-number').checked = Boolean(state.hideNumber);
-    const username = state.hideNumber ? (state.name || 'cliente').toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 30) || 'cliente.prueba' : null;
+    const username = state.hideNumber ? (state.name || 'cliente').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 30) || 'cliente.prueba' : null;
     void fetch('/api/sim/username', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ from: state.number, username: username && username.length >= 3 ? username : (username ? 'cliente.prueba' : null) }),

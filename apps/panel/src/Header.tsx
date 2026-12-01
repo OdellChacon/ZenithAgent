@@ -27,8 +27,8 @@ const MAIN: { id: Section; label: string; icon: ReactNode }[] = [
 
 const CHANNELS: { id: Section; label: string; channel: string; soon?: boolean }[] = [
   { id: 'channels', label: 'WhatsApp', channel: 'whatsapp' },
-  { id: 'facebook', label: 'Facebook', channel: 'facebook', soon: true },
-  { id: 'instagram', label: 'Instagram', channel: 'instagram', soon: true },
+  { id: 'facebook', label: 'Facebook', channel: 'facebook' },
+  { id: 'instagram', label: 'Instagram', channel: 'instagram' },
   { id: 'tiktok', label: 'TikTok', channel: 'tiktok', soon: true },
 ];
 

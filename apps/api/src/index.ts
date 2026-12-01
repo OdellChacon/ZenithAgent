@@ -26,6 +26,11 @@ const env = z
     ENCRYPTION_MASTER_KEY: z.string().optional(),
     ENCRYPTION_MASTER_KEY_ID: z.string().optional(),
     DEV_WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
+    // Conexión de la página de Facebook e Instagram desde el panel: configuración de Facebook
+    // Login for Business (opcional; sin ella se piden los permisos directamente).
+    META_PAGES_CONFIG_ID: z.string().trim().optional(),
+    // Página de prueba del simulador (la que conecta el panel en desarrollo).
+    DEV_META_PAGE_ID: z.string().optional(),
   })
   .parse(process.env);
 
@@ -47,6 +52,9 @@ function signupConfig() {
     ...(env.ENCRYPTION_MASTER_KEY_ID ? { masterKeyId: env.ENCRYPTION_MASTER_KEY_ID } : {}),
     ...(env.META_GRAPH_BASE_URL ? { graphBaseUrl: env.META_GRAPH_BASE_URL } : {}),
     ...(local && env.DEV_WHATSAPP_PHONE_NUMBER_ID ? { simulatedPhoneNumberId: env.DEV_WHATSAPP_PHONE_NUMBER_ID } : {}),
+    ...(env.META_PAGES_CONFIG_ID ? { pagesConfigId: env.META_PAGES_CONFIG_ID } : {}),
+    // Con el simulador, la página de prueba (la misma que usa el simulador por defecto).
+    ...(local ? { simulatedPageId: env.DEV_META_PAGE_ID || '100000000000777' } : {}),
   };
 }
 

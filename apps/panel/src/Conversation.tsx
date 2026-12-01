@@ -164,6 +164,24 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
     >
       {who && <span className="who">{who}</span>}
       {m.replyTo && !m.deletedAt && <Quote q={m.replyTo} />}
+      {m.story && !m.deletedAt && (
+        <span className="msg-tag">
+          {m.story.kind === 'mention' ? 'Mencionó a la tienda en su historia' : 'Respondió a una historia de la tienda'}
+          {m.story.url && (
+            <>
+              {' · '}
+              <a href={m.story.url} target="_blank" rel="noopener noreferrer">
+                Ver historia
+              </a>
+            </>
+          )}
+        </span>
+      )}
+      {m.commentReply && (
+        <span className="msg-tag" title={m.commentReply.commentText}>
+          Respuesta por privado a su comentario{m.commentReply.commentText ? `: «${m.commentReply.commentText.slice(0, 80)}»` : ''}
+        </span>
+      )}
       {m.deletedAt ? (
         <p className="muted deleted">{m.direction === 'in' ? 'El cliente eliminó este mensaje' : 'Mensaje eliminado'}</p>
       ) : m.type === 'image' && m.imageId ? (
@@ -175,6 +193,8 @@ function Bubble({ m, fresh }: { m: Message; fresh: boolean }) {
         <FileView f={m.file} caption={m.body} />
       ) : m.type !== 'text' && m.author === 'agent' && !m.sentBy ? (
         <p className="muted">[{m.type === 'image' ? 'Foto' : m.type === 'audio' ? 'Nota de voz' : m.type === 'video' ? 'Video' : 'Archivo'} enviado desde el teléfono]{m.body ? ` ${m.body}` : ''}</p>
+      ) : m.type === 'story_mention' ? (
+        m.body ? <p>{m.body}</p> : null
       ) : m.direction === 'in' && m.type !== 'text' ? (
         <CustomerMedia m={m} />
       ) : (

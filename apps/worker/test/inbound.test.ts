@@ -1,5 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type pg from 'pg';
+import { encryptCredentials } from '@zenith/core';
+import { autoReplyComment } from '../src/comments.js';
 import { parseWhatsAppWebhook } from '@zenith/channel-whatsapp';
 import { parseMetaMessagingWebhook } from '@zenith/channel-meta';
 import { insertWebhookEvent, purgeOldWebhookEvents, reclaimStaleWebhookEvents, withTenant, type Pool } from '@zenith/db';
@@ -795,6 +798,129 @@ describe.skipIf(!hasDb)('worker de entrada', () => {
       );
       const [manual] = await ingestMeta(page([{ sender: { id: pageId }, recipient: { id: '9003' }, timestamp: Date.now(), message: { mid: `m_ok${Date.now()}`, text: 'Ok', is_echo: true } }]));
       expect(await processInboundEvent(app, manual!)).toMatchObject({ result: 'agent_echo', conversationId: m.conversationId });
+    });
+  });
+
+  describe('Instagram: historias, comentarios y respuesta privada', () => {
+    const masterKey = randomBytes(32);
+    const igId = `1784${Date.now()}`;
+    const igPage = `${Date.now()}7`;
+    let igAccount: string;
+    beforeAll(async () => {
+      igAccount = (
+        await owner.query<{ id: string }>(`INSERT INTO channel_accounts (tenant_id, channel, external_account_id, display_name) VALUES ($1, 'instagram', $2, '@tienda') RETURNING id`, [
+          t.tenantId,
+          igId,
+        ])
+      ).rows[0]!.id;
+      await owner.query('UPDATE channel_accounts SET credentials_enc = $2 WHERE id = $1', [
+        igAccount,
+        encryptCredentials(JSON.stringify({ accessToken: 'PAGE-TOKEN', pageId: igPage }), masterKey, igAccount),
+      ]);
+    });
+    afterAll(async () => {
+      await owner.query('DELETE FROM webhook_events WHERE channel_external_account_id = $1', [igId]);
+      await owner.query('DELETE FROM comment_settings WHERE tenant_id = $1', [t.tenantId]);
+    });
+    const ig = (messaging: unknown[]) => ({ object: 'instagram', entry: [{ id: igId, time: Date.now(), messaging }] });
+    async function ingestIg(payload: unknown) {
+      const ids: string[] = [];
+      for (const e of parseMetaMessagingWebhook(payload)) {
+        const id = await insertWebhookEvent(app, e, payload);
+        if (id) ids.push(id);
+      }
+      return ids;
+    }
+
+    it('guarda la respuesta a una historia y la mención como mensajes del cliente, con la historia', async () => {
+      const [replyId] = await ingestIg(ig([{ sender: { id: '7001' }, recipient: { id: igId }, timestamp: Date.now(), message: { mid: `m_s${Date.now()}`, text: '¿Ese piso lo tienen?', reply_to: { story: { url: 'https://lookaside.fbsbx.com/h', id: 'S1' } } } }]));
+      const r = await processInboundEvent(app, replyId!);
+      if (r.result !== 'message') throw new Error('se esperaba un mensaje');
+      const [mentionId] = await ingestIg(ig([{ sender: { id: '7001' }, recipient: { id: igId }, timestamp: Date.now(), message: { mid: `m_m${Date.now()}`, attachments: [{ type: 'story_mention', payload: { url: 'https://lookaside.fbsbx.com/m' } }] } }]));
+      const m = await processInboundEvent(app, mentionId!);
+      if (m.result !== 'message') throw new Error('se esperaba un mensaje');
+      const rows = (await owner.query(`SELECT type, body, attachments FROM messages WHERE conversation_id = $1 ORDER BY seq`, [r.conversationId])).rows;
+      expect(rows).toEqual([
+        { type: 'text', body: '¿Ese piso lo tienen?', attachments: [{ story: { kind: 'reply', url: 'https://lookaside.fbsbx.com/h', id: 'S1' } }] },
+        { type: 'story_mention', body: null, attachments: [{ story: { kind: 'mention', url: 'https://lookaside.fbsbx.com/m' } }] },
+      ]);
+    });
+
+    it('guarda los comentarios una sola vez y, si está activado, el bot contesta por privado y abre la conversación', async () => {
+      const comment = (id: string, text: string) => ({
+        object: 'instagram',
+        entry: [{ id: igId, time: Math.floor(Date.now() / 1000), changes: [{ field: 'comments', value: { id, text, from: { id: 'IGU1', username: 'ana.p' }, media: { id: 'M1', media_product_type: 'FEED' } } }] }],
+      });
+      const cid = `17890${Date.now()}`;
+      const [first] = await ingestIg(comment(cid, '¿Precio?'));
+      const out = await processInboundEvent(app, first!);
+      expect(out).toMatchObject({ result: 'comment', tenantId: t.tenantId, commentId: expect.any(String) });
+      if (out.result !== 'comment') return;
+      // El mismo aviso otra vez (otro webhook con el mismo comentario): no se duplica.
+      await owner.query('DELETE FROM webhook_events WHERE external_event_id = $1', [`comment:${cid}`]);
+      const [again] = await ingestIg(comment(cid, '¿Precio?'));
+      expect(await processInboundEvent(app, again!)).toMatchObject({ result: 'comment', commentId: null });
+
+      const calls: { url: string; body: unknown }[] = [];
+      const graph = async (input: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+        return new Response(JSON.stringify({ recipient_id: '7002', message_id: 'm_priv1' }), { status: 200 });
+      };
+      const deps = { pool: app, masterKey, graphApiVersion: 'v27.0', fetch: graph as typeof fetch };
+      // Sin activar, no contesta.
+      expect(await autoReplyComment(deps, t.tenantId, out.commentId!)).toEqual({ result: 'skipped', reason: 'disabled' });
+      await owner.query(`INSERT INTO comment_settings (tenant_id, auto_reply, reply_text) VALUES ($1, true, '¡Hola! Te escribimos por aquí.')`, [t.tenantId]);
+      const replied = await autoReplyComment(deps, t.tenantId, out.commentId!);
+      expect(replied).toEqual({ result: 'replied', conversationId: expect.any(String) });
+      expect(calls[0]).toEqual({ url: `https://graph.facebook.com/v27.0/${igPage}/messages`, body: { recipient: { comment_id: cid }, message: { text: '¡Hola! Te escribimos por aquí.' } } });
+      // Una sola respuesta privada por comentario.
+      expect(await autoReplyComment(deps, t.tenantId, out.commentId!)).toEqual({ result: 'skipped', reason: 'not_pending' });
+
+      if (replied.result !== 'replied') return;
+      const conv = (await owner.query('SELECT c.last_inbound_at, ci.external_user_id, ct.name FROM conversations c JOIN contacts ct ON ct.id = c.contact_id JOIN contact_identities ci ON ci.contact_id = ct.id WHERE c.id = $1', [replied.conversationId])).rows[0];
+      expect(conv).toEqual({ last_inbound_at: null, external_user_id: '7002', name: '@ana.p' });
+      const msg = (await owner.query('SELECT author, body, external_message_id, attachments FROM messages WHERE conversation_id = $1', [replied.conversationId])).rows[0];
+      expect(msg).toEqual({ author: 'bot', body: '¡Hola! Te escribimos por aquí.', external_message_id: 'm_priv1', attachments: [{ commentReply: true, commentText: '¿Precio?' }] });
+      expect((await owner.query('SELECT status, conversation_id FROM social_comments WHERE id = $1', [out.commentId])).rows[0]).toEqual({ status: 'replied', conversation_id: replied.conversationId });
+
+      // Si el cliente contesta, sigue la misma conversación (ya con la ventana abierta).
+      const [answer] = await ingestIg(ig([{ sender: { id: '7002' }, recipient: { id: igId }, timestamp: Date.now(), message: { mid: `m_r${Date.now()}`, text: 'Hola, quería el precio del piso' } }]));
+      expect(await processInboundEvent(app, answer!)).toMatchObject({ result: 'message', conversationId: replied.conversationId });
+    });
+
+    it('si Meta rechaza la respuesta privada, el comentario queda para un asesor con el motivo', async () => {
+      const cid = `17891${Date.now()}`;
+      const [id] = await ingestIg({
+        object: 'instagram',
+        entry: [{ id: igId, time: Math.floor(Date.now() / 1000), changes: [{ field: 'comments', value: { id: cid, text: 'Lindo', from: { id: 'IGU2' } } }] }],
+      });
+      const out = await processInboundEvent(app, id!);
+      if (out.result !== 'comment') throw new Error('se esperaba un comentario');
+      const failing = async () => new Response(JSON.stringify({ error: { code: 10900, message: 'Activity already replied to' } }), { status: 400 });
+      const r = await autoReplyComment({ pool: app, masterKey, graphApiVersion: 'v27.0', fetch: failing as typeof fetch }, t.tenantId, out.commentId!);
+      expect(r).toMatchObject({ result: 'failed', error: expect.stringContaining('already replied') });
+      expect((await owner.query('SELECT status, reply_error FROM social_comments WHERE id = $1', [out.commentId])).rows[0]).toMatchObject({ status: 'failed' });
+    });
+
+    it('una cita o reacción a la foto (enviada con su texto aparte) se enlaza al mensaje de la foto', async () => {
+      const [hi] = await ingestIg(ig([{ sender: { id: '7003' }, recipient: { id: igId }, timestamp: Date.now(), message: { mid: `m_hi${Date.now()}`, text: 'Hola' } }]));
+      const h = await processInboundEvent(app, hi!);
+      if (h.result !== 'message') throw new Error('se esperaba un mensaje');
+      // La foto salió en dos partes: la foto (m_foto) y el texto (m_texto, que queda como principal).
+      const photo = (
+        await owner.query<{ id: string }>(
+          `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, external_message_id, alt_external_ids) VALUES ($1, $2, 'out', 'bot', 'image', 'Roble', $3, $4) RETURNING id`,
+          [t.tenantId, h.conversationId, `m_texto${Date.now()}`, [`m_foto${Date.now()}`, `m_texto${Date.now()}`]],
+        )
+      ).rows[0]!.id;
+      const photoMid = (await owner.query<{ alt_external_ids: string[] }>('SELECT alt_external_ids FROM messages WHERE id = $1', [photo])).rows[0]!.alt_external_ids[0]!;
+      const [q] = await ingestIg(ig([{ sender: { id: '7003' }, recipient: { id: igId }, timestamp: Date.now(), message: { mid: `m_q${Date.now()}`, text: '¿Y esta?', reply_to: { mid: photoMid } } }]));
+      const quoted = await processInboundEvent(app, q!);
+      if (quoted.result !== 'message') throw new Error('se esperaba un mensaje');
+      expect((await owner.query('SELECT reply_to_message_id FROM messages WHERE id = $1', [quoted.messageId])).rows[0].reply_to_message_id).toBe(photo);
+      const [react] = await ingestIg(ig([{ sender: { id: '7003' }, recipient: { id: igId }, timestamp: Date.now(), reaction: { mid: photoMid, action: 'react', emoji: '❤️' } }]));
+      await processInboundEvent(app, react!);
+      expect((await owner.query('SELECT customer_reaction FROM messages WHERE id = $1', [photo])).rows[0].customer_reaction).toBe('❤️');
     });
   });
 });

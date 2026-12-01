@@ -50,6 +50,12 @@ export type InboundOutcome =
       notice: NonNullable<ParsedEvent['account']>;
     }
   | {
+      /** Comentario nuevo en Instagram (commentId null: ya estaba guardado). */
+      result: 'comment';
+      tenantId: string;
+      commentId: string | null;
+    }
+  | {
       /** Meta cambió el estado de una plantilla; `tenantIds`: negocios donde quedó guardado. */
       result: 'template';
       tenantIds: string[];
@@ -84,6 +90,26 @@ export async function processInboundEvent(pool: Pool, webhookEventId: string): P
     if (event.kind === 'unsupported') {
       await finishWebhookEvent(pool, row.id, 'ignored', `tipo no soportado: ${event.unsupportedType ?? 'desconocido'}`);
       return { result: 'ignored', reason: 'unsupported' };
+    }
+
+    if (event.kind === 'comment' && event.comment) {
+      const account = await resolveChannelAccount(pool, event.channel, event.channelExternalAccountId);
+      if (!account) {
+        await finishWebhookEvent(pool, row.id, 'failed', 'cuenta de canal desconocida o inactiva');
+        return { result: 'failed', reason: 'unknown_channel_account' };
+      }
+      const cm = event.comment;
+      const inserted = await withTenant(pool, account.tenantId, (c) =>
+        c.query<{ id: string }>(
+          `INSERT INTO social_comments (tenant_id, channel_account_id, external_comment_id, parent_comment_id, media_id, media_type, author_id, author_username, text, commented_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           ON CONFLICT (channel_account_id, external_comment_id) DO NOTHING
+           RETURNING id`,
+          [account.tenantId, account.channelAccountId, cm.id, cm.parentId ?? null, cm.mediaId ?? null, cm.mediaType ?? null, cm.author.id ?? null, cm.author.username ?? null, cm.text, event.occurredAt],
+        ),
+      );
+      await finishWebhookEvent(pool, row.id, 'processed');
+      return { result: 'comment', tenantId: account.tenantId, commentId: inserted.rows[0]?.id ?? null };
     }
 
     if (event.kind === 'template' && event.template) {
@@ -198,15 +224,26 @@ async function storeMessage(
   const contactId = await upsertContact(client, tenantId, event.channel, from);
   const conversationId = await openConversation(client, tenantId, channelAccountId, contactId);
 
-  const type = event.media?.[0]?.type ?? (event.location ? 'location' : event.sharedContacts ? 'contacts' : 'text');
+  const type =
+    event.story?.kind === 'mention'
+      ? 'story_mention'
+      : (event.media?.[0]?.type ?? (event.location ? 'location' : event.sharedContacts ? 'contacts' : 'text'));
   const body = event.location ? locationText(event.location) : event.sharedContacts ? contactsText(event.sharedContacts) : (event.text ?? null);
-  const attachments = event.location ? [{ location: event.location }] : event.sharedContacts ? [{ contacts: event.sharedContacts }] : (event.media ?? []);
+  // Historias de Instagram: la respuesta a una historia del negocio o la mención en la del cliente.
+  const story = event.story ? [{ story: event.story }] : [];
+  const attachments = event.location
+    ? [{ location: event.location }]
+    : event.sharedContacts
+      ? [{ contacts: event.sharedContacts }]
+      : event.media?.length
+        ? [...event.media, ...story]
+        : story;
   // Si cita un mensaje, se guarda cuál, siempre que sea de una conversación de este mismo cliente.
   const inserted = await client.query<{ id: string }>(
     `INSERT INTO messages (tenant_id, conversation_id, direction, author, type, body, attachments, external_message_id, created_at, reply_to_message_id)
      VALUES ($1, $2, 'in', 'customer', $3, $4, $5, $6, $7,
              (SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id
-               WHERE $8::text IS NOT NULL AND m.tenant_id = $1 AND m.external_message_id = $8 AND c.contact_id = $9
+               WHERE $8::text IS NOT NULL AND m.tenant_id = $1 AND (m.external_message_id = $8 OR m.alt_external_ids @> ARRAY[$8::text]) AND c.contact_id = $9
                LIMIT 1))
      ON CONFLICT (tenant_id, external_message_id) WHERE external_message_id IS NOT NULL DO NOTHING
      RETURNING id`,
@@ -277,7 +314,7 @@ async function applyReaction(client: PoolClient, tenantId: string, event: Parsed
   if (!r || !event.from) throw new Error('Reacción sin datos');
   const { rows } = await client.query<{ conversation_id: string }>(
     `UPDATE messages m SET customer_reaction = $3, reacted_at = $4
-      WHERE m.tenant_id = $1 AND m.external_message_id = $2 AND m.deleted_at IS NULL
+      WHERE m.tenant_id = $1 AND (m.external_message_id = $2 OR m.alt_external_ids @> ARRAY[$2::text]) AND m.deleted_at IS NULL
         AND (m.reacted_at IS NULL OR m.reacted_at <= $4)
         AND m.conversation_id IN (
           SELECT c.id FROM conversations c JOIN contact_identities ci ON ci.contact_id = c.contact_id

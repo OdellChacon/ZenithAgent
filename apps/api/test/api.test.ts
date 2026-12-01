@@ -85,6 +85,19 @@ describe.skipIf(!hasDb)('API del panel', () => {
     // Archivo del cliente: primero la url (Graph API) y después los bytes (CDN de Meta).
     if (url.pathname.endsWith('/MEDIA-FOTO')) return json(200, { url: 'https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=1', mime_type: 'image/jpeg' });
     if (url.hostname === 'lookaside.fbsbx.com') return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+    // Facebook e Instagram: token largo, páginas que administra, preguntas al abrir el chat y respuesta privada.
+    if (url.pathname.endsWith('/oauth/access_token') && url.searchParams.get('grant_type') === 'fb_exchange_token') {
+      return url.searchParams.get('fb_exchange_token') === 'TOKEN-CORTO' ? json(200, { access_token: 'TOKEN-LARGO', expires_in: 5183944 }) : json(400, { error: { code: 190, message: 'Invalid token' } });
+    }
+    if (url.pathname.endsWith('/me/accounts')) {
+      return json(200, { data: [{ id: '5550001', name: 'Mora Mora', access_token: 'PAGE-TOKEN-1', instagram_business_account: { id: '17841500001', username: 'moramora' } }] });
+    }
+    if (url.pathname.endsWith('/me/messenger_profile')) {
+      return init?.method === 'POST' || init?.method === 'DELETE'
+        ? json(200, { result: 'success' })
+        : json(200, { data: [{ call_to_actions: [{ question: '¿Dónde quedan?', payload: 'pregunta:1' }], locale: 'default' }] });
+    }
+    if (url.pathname.endsWith('/5550001/messages')) return json(200, { recipient_id: '880001', message_id: 'm_privado' });
     if (url.pathname.endsWith('/oauth/access_token')) {
       return url.searchParams.get('code') === 'codigo-bueno'
         ? json(200, { access_token: 'TOKEN-NEGOCIO', token_type: 'bearer' })
@@ -723,6 +736,86 @@ describe.skipIf(!hasDb)('API del panel', () => {
     // Si WhatsApp la rechaza, se muestra su motivo.
     expect((await create({ ...base, name: 'ya existe' }, admin)).json().error.message).toContain('Ya existe una plantilla con ese nombre');
     await owner.query('DELETE FROM whatsapp_template_status WHERE tenant_id = $1', [t.tenantId]);
+    graphCalls.length = 0;
+  });
+
+  it('conecta la página de Facebook y su Instagram desde el panel; un asesor no puede', async () => {
+    const ana = (await login(users.ana.email)).cookie;
+    const admin = (await login(users.admin.email)).cookie;
+    const post = (url: string, payload: unknown, c: string) => app.inject({ method: 'POST', url, headers: headers(c), payload: payload as object });
+    expect((await app.inject({ method: 'GET', url: '/api/v1/channels/meta/signup', headers: headers(ana) })).json()).toEqual({ enabled: false, canConnect: false });
+    expect((await app.inject({ method: 'GET', url: '/api/v1/channels/meta/signup', headers: headers(admin) })).json()).toMatchObject({
+      enabled: true,
+      appId: 'APP-1',
+      scopes: expect.arrayContaining(['instagram_manage_messages', 'instagram_manage_comments', 'pages_messaging']),
+    });
+    expect((await post('/api/v1/channels/meta/pages', { userToken: 'TOKEN-CORTO' }, ana)).statusCode).toBe(403);
+    expect((await post('/api/v1/channels/meta/pages', { userToken: 'malo' }, admin)).statusCode).toBe(502);
+    const pages = (await post('/api/v1/channels/meta/pages', { userToken: 'TOKEN-CORTO' }, admin)).json();
+    expect(pages).toEqual({ pages: [{ id: '5550001', name: 'Mora Mora', instagram: { id: '17841500001', username: 'moramora' } }] });
+    expect(JSON.stringify(pages)).not.toContain('PAGE-TOKEN-1'); // el token de la página no sale al navegador
+
+    graphCalls.length = 0;
+    const done = await post('/api/v1/channels/meta/connect', { userToken: 'TOKEN-CORTO', pageId: '5550001', instagram: true }, admin);
+    expect(done.json()).toMatchObject({ ok: true, connected: [{ channel: 'messenger', name: 'Mora Mora' }, { channel: 'instagram', name: '@moramora' }], warnings: [] });
+    expect(graphCalls.some((c) => c.startsWith('POST /v27.0/5550001/subscribed_apps'))).toBe(true);
+    const rows = (await owner.query(`SELECT id, channel, credentials_enc FROM channel_accounts WHERE external_account_id IN ('5550001', '17841500001') ORDER BY channel`)).rows;
+    expect(rows.map((r) => r.channel)).toEqual(['instagram', 'messenger']);
+    expect(JSON.parse(decryptCredentials(rows[0].credentials_enc, masterKey, rows[0].id))).toEqual({ accessToken: 'PAGE-TOKEN-1', pageId: '5550001' });
+    expect((await post('/api/v1/channels/meta/connect', { userToken: 'TOKEN-CORTO', pageId: '999' }, admin)).statusCode).toBe(404);
+
+    // Preguntas al abrir el chat de la cuenta de Instagram.
+    const igAccount = rows[0].id;
+    const get = (await app.inject({ method: 'GET', url: `/api/v1/channels/${igAccount}/ice-breakers`, headers: headers(ana) })).json();
+    expect(get).toMatchObject({ items: [{ question: '¿Dónde quedan?' }], max: 4 });
+    const put = (items: unknown, c = admin) => app.inject({ method: 'PUT', url: `/api/v1/channels/${igAccount}/ice-breakers`, headers: headers(c), payload: { items } });
+    expect((await put(['¿Hacen envíos?'], ana)).statusCode).toBe(403);
+    expect((await put(['a', 'b', 'c', 'd', 'e'])).statusCode).toBe(400);
+    expect((await put(['Igual', 'igual'])).json().error.message).toContain('iguales');
+    graphCalls.length = 0;
+    expect((await put(['¿Dónde quedan?', '¿Hacen envíos?'])).statusCode).toBe(200);
+    expect(graphCalls[0]).toContain('platform=instagram');
+    expect(graphCalls[0]).toContain('"question":"¿Hacen envíos?","payload":"pregunta:2"');
+
+    // Comentarios: un asesor los contesta por privado una sola vez; la conversación queda en la bandeja.
+    const comment = (
+      await owner.query<{ id: string }>(
+        `INSERT INTO social_comments (tenant_id, channel_account_id, external_comment_id, author_username, text, commented_at, media_type)
+         VALUES ($1, $2, '17899001', 'ana.p', '¿Precio?', now() - interval '1 hour', 'REELS') RETURNING id`,
+        [t.tenantId, igAccount],
+      )
+    ).rows[0]!.id;
+    const old = (
+      await owner.query<{ id: string }>(
+        `INSERT INTO social_comments (tenant_id, channel_account_id, external_comment_id, text, commented_at) VALUES ($1, $2, '17899002', 'Viejo', now() - interval '8 days') RETURNING id`,
+        [t.tenantId, igAccount],
+      )
+    ).rows[0]!.id;
+    const list = (await app.inject({ method: 'GET', url: '/api/v1/comments', headers: headers(ana) })).json();
+    expect(list.items.find((c: { id: string }) => c.id === comment)).toMatchObject({ author: 'ana.p', text: '¿Precio?', mediaType: 'REELS', status: 'new', canReply: true });
+    expect(list.items.find((c: { id: string }) => c.id === old)).toMatchObject({ canReply: false });
+    graphCalls.length = 0;
+    const sent = await post(`/api/v1/comments/${comment}/reply`, { text: 'Hola Ana, te paso el precio por aquí' }, ana);
+    expect(sent.statusCode).toBe(200);
+    expect(graphCalls[0]).toContain('"recipient":{"comment_id":"17899001"}');
+    expect((await post(`/api/v1/comments/${comment}/reply`, { text: 'Otra vez' }, ana)).statusCode).toBe(409);
+    expect((await post(`/api/v1/comments/${old}/reply`, { text: 'Tarde' }, ana)).statusCode).toBe(409);
+    const after = (await app.inject({ method: 'GET', url: '/api/v1/comments', headers: headers(ana) })).json().items.find((c: { id: string }) => c.id === comment);
+    expect(after).toMatchObject({ status: 'replied', reply: { text: 'Hola Ana, te paso el precio por aquí', by: 'ana' }, conversationId: expect.any(String) });
+    const conv = (await app.inject({ method: 'GET', url: `/api/v1/conversations/${after.conversationId}`, headers: headers(ana) })).json();
+    expect(conv.messages.at(-1)).toMatchObject({ author: 'agent', body: 'Hola Ana, te paso el precio por aquí', commentReply: { commentText: '¿Precio?' } });
+    expect((await post(`/api/v1/comments/${old}/ignore`, {}, ana)).statusCode).toBe(200);
+
+    // Ajuste de respuesta automática: solo dueño o administrador.
+    const settings = (c: string, payload: unknown) => app.inject({ method: 'PUT', url: '/api/v1/comments/settings', headers: headers(c), payload: payload as object });
+    expect((await settings(ana, { autoReply: true, replyText: 'Hola' })).statusCode).toBe(403);
+    expect((await settings(admin, { autoReply: true, replyText: '  ' })).statusCode).toBe(400);
+    expect((await settings(admin, { autoReply: true, replyText: '¡Hola! Te escribimos por privado.' })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/comments', headers: headers(ana) })).json().settings).toEqual({ autoReply: true, replyText: '¡Hola! Te escribimos por privado.' });
+    // Otro negocio no ve estos comentarios.
+    expect((await app.inject({ method: 'GET', url: '/api/v1/comments', headers: headers((await login(users.ajeno.email)).cookie) })).json().items).toEqual([]);
+    await owner.query(`DELETE FROM channel_accounts WHERE external_account_id IN ('5550001', '17841500001')`);
+    await owner.query('DELETE FROM comment_settings WHERE tenant_id = $1', [t.tenantId]);
     graphCalls.length = 0;
   });
 

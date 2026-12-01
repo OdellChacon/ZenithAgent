@@ -11,6 +11,7 @@ import { ChannelAlerts } from './ChannelAlerts';
 import { Channels } from './Channels';
 import { Catalogs } from './Catalogs';
 import { ComingSoon } from './ComingSoon';
+import { MetaChannel } from './MetaChannel';
 import { unlockAudioOnGesture } from './sounds';
 import { MessagesSquare } from 'lucide-react';
 import { EmptyState } from './EmptyState';
@@ -123,7 +124,9 @@ export function App() {
     <div className="app">
       <Header me={me} live={live} section={route.section} onNavigate={(section) => go({ section, id: null })} onLogout={logout} />
       <ChannelAlerts tick={tick} />
-      {route.section === 'facebook' || route.section === 'instagram' || route.section === 'tiktok' ? (
+      {route.section === 'facebook' || route.section === 'instagram' ? (
+        <MetaChannel key={route.section} which={route.section} tick={tick} onOpenConversation={open} />
+      ) : route.section === 'tiktok' ? (
         <ComingSoon key={route.section} which={route.section} />
       ) : route.section === 'channels' ? (
         <Channels tick={tick} />

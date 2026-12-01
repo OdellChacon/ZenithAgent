@@ -105,8 +105,15 @@ const sendSchema = z.object({
   button: z.boolean().optional(),
   /** Id del mensaje del negocio que el cliente cita al responder (como "Responder" en WhatsApp). */
   replyTo: z.string().trim().min(1).max(200).optional(),
+  /** Instagram: el texto responde a una historia de la tienda, o es una mención en la del cliente. */
+  story: z.enum(['reply', 'mention']).optional(),
+  /** El cliente tocó una pregunta al abrir el chat (el texto es la pregunta). */
+  iceBreaker: z.boolean().optional(),
   channel: channelSchema,
 });
+
+/** Imagen de una historia simulada (para el enlace "Ver historia" del panel). */
+const STORY_URL = 'https://lookaside.fbsbx.com/ig_messaging_cdn/historia-simulada.jpg';
 
 const reactSchema = z.object({
   from: z.string().regex(/^\d{8,15}$/, 'Número inválido'),
@@ -375,10 +382,22 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     if (!parsed.success) {
       return reply.code(400).send({ error: { code: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Datos inválidos' } });
     }
-    const { from, name, text, button, replyTo, channel } = parsed.data;
+    const { from, name, text, button, replyTo, channel, story, iceBreaker } = parsed.data;
     const id = channel === 'whatsapp' ? `wamid.SIM${Date.now()}${++seq}` : `m_SIM${Date.now()}${++seq}`;
     inbound.set(id, from);
     if (channel !== 'whatsapp') {
+      // Pregunta al abrir el chat: llega como postback con la pregunta y su payload.
+      if (iceBreaker) {
+        const payload = (iceBreakers.get(channel === 'instagram' ? 'instagram' : 'messenger') ?? []).find((i) => i.question === text)?.payload ?? text;
+        return sendCustomerWebhook(reply, from, name, id, { postback: { title: text, payload, mid: id } }, channel);
+      }
+      // Instagram: respuesta a una historia de la tienda o mención en la historia del cliente.
+      if (story === 'reply') {
+        return sendCustomerWebhook(reply, from, name, id, { text, reply_to: { story: { url: `${STORY_URL}?h=${seq}`, id: `story-${seq}` } } }, channel);
+      }
+      if (story === 'mention') {
+        return sendCustomerWebhook(reply, from, name, id, { attachments: [{ type: 'story_mention', payload: { url: `${STORY_URL}?m=${seq}` } }] }, channel);
+      }
       const message = replyTo ? { text, reply_to: { mid: replyTo } } : { text };
       return sendCustomerWebhook(reply, from, name, id, button ? { postback: { title: text, payload: text, mid: id } } : message, channel);
     }
@@ -799,7 +818,8 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
   // ---------------------------------------------------------------- papel de Meta: Send API de la página
 
   const pageSendSchema = z.object({
-    recipient: z.object({ id: z.string().min(1) }),
+    // id: la persona; comment_id: respuesta privada a un comentario de Instagram.
+    recipient: z.union([z.object({ id: z.string().min(1) }), z.object({ comment_id: z.string().min(1) })]),
     messaging_type: z.string().optional(),
     tag: z.string().optional(),
     sender_action: z.enum(['mark_seen', 'typing_on', 'typing_off']).optional(),
@@ -807,9 +827,13 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
       .object({
         text: z.string().optional(),
         attachment: z.object({ type: z.string(), payload: z.object({ attachment_id: z.string() }) }).optional(),
+        quick_replies: z.array(z.object({ content_type: z.literal('text'), title: z.string().min(1).max(20), payload: z.string().max(1000) })).max(13).optional(),
       })
       .optional(),
   });
+
+  /** Comentarios simulados de Instagram: id → quién comentó (y si ya se le contestó por privado). */
+  const comments = new Map<string, { from: string; replied: boolean }>();
 
   /**
    * POST /{page_id}/messages: Messenger y las cuentas de Instagram vinculadas. Como Meta: fuera
@@ -820,7 +844,18 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     const parsed = pageSendSchema.safeParse(raw);
     if (!parsed.success) return reply.code(400).send({ error: { code: 100, message: 'Cuerpo inválido' } });
     const body = parsed.data;
-    const to = body.recipient.id;
+    let to: string;
+    if ('comment_id' in body.recipient) {
+      // Como Meta: un solo mensaje privado por comentario, solo texto.
+      const comment = comments.get(body.recipient.comment_id);
+      if (!comment) return reply.code(400).send({ error: { code: 100, message: 'Comentario desconocido' } });
+      if (comment.replied) return reply.code(400).send({ error: { code: 10900, message: 'Ya se respondió este comentario por privado' } });
+      if (!body.message?.text) return reply.code(400).send({ error: { code: 100, message: 'La respuesta privada es solo texto' } });
+      comment.replied = true;
+      to = comment.from;
+    } else {
+      to = body.recipient.id;
+    }
     const user = metaUsers.get(to);
     if (!user) return reply.code(400).send({ error: { code: 100, message: 'No hay ninguna persona con ese id' } });
     if (body.sender_action) {
@@ -854,6 +889,7 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
             },
           }
         : {}),
+      ...(body.message?.quick_replies?.length ? { buttons: body.message.quick_replies.map((q) => q.title) } : {}),
       at: new Date().toISOString(),
     };
     botMessages.push(message);
@@ -1004,6 +1040,54 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
     return { h: `4::sim-${createHash('sha256').update(data).digest('hex').slice(0, 16)}` };
   });
 
+  /**
+   * El cliente comenta una publicación de Instagram de la tienda: llega como webhook de Instagram
+   * con el campo "comments". Forma según lo conocido de Meta **[por confirmar con uno real]**.
+   */
+  app.post('/api/sim/comment', async (req, reply) => {
+    const parsed = z
+      .object({
+        from: z.string().regex(/^\d{8,15}$/),
+        name: z.string().trim().min(1).max(60),
+        text: z.string().trim().min(1).max(2200),
+        mediaType: z.enum(['FEED', 'REELS']).default('FEED'),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 'invalid_input', message: 'Datos inválidos' } });
+    const { from, name, text, mediaType } = parsed.data;
+    rememberMetaUser(from, { channel: 'instagram', name });
+    const commentId = `179${Date.now()}${++seq}`;
+    comments.set(commentId, { from, replied: false });
+    // "Ana Pérez" → "ana.perez": primero se quitan las tildes, después lo que no es letra o número.
+    const username =
+      name
+        .normalize('NFD')
+        .replace(/[̀-ͯ]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '.')
+        .replace(/^\.+|\.+$/g, '') || 'cliente';
+    let status: number;
+    try {
+      status = await postWebhook(
+        {
+          object: 'instagram',
+          entry: [
+            {
+              id: instagramId,
+              time: Math.floor(Date.now() / 1000),
+              changes: [{ field: 'comments', value: { id: commentId, text, from: { id: `ig${from}`, username }, media: { id: '18000000000000001', media_product_type: mediaType } } }],
+            },
+          ],
+        },
+        'instagram',
+      );
+    } catch {
+      return reply.code(502).send({ error: { code: 'gateway_unreachable', message: `No se pudo conectar con el gateway en ${deps.gatewayUrl}` } });
+    }
+    if (status !== 200) return reply.code(502).send({ error: { code: 'gateway_rejected', message: `El gateway respondió ${status}` } });
+    return { ok: true, commentId };
+  });
+
   /** Para probar clientes con nombre de usuario: oculta (o vuelve a mostrar) el número de un cliente. */
   app.post('/api/sim/username', async (req, reply) => {
     const parsed = z
@@ -1018,10 +1102,61 @@ export function buildSimulator(deps: SimulatorDeps): FastifyInstance & { botMess
 
   app.get<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/oauth/access_token', async (req, reply) => {
     if (badVersion(req.params.version)) return reply.code(404).send({ error: { code: 'not_found', message: 'No existe' } });
-    const { client_id, client_secret, code } = req.query;
+    const { client_id, client_secret, code, grant_type, fb_exchange_token } = req.query;
+    // Cambio por un token largo de usuario (conexión de la página desde el panel).
+    if (grant_type === 'fb_exchange_token') {
+      if (!client_id || !client_secret || !fb_exchange_token) return reply.code(400).send({ error: { code: 100, message: 'Faltan parámetros' } });
+      return { access_token: `SIM-USER-${Date.now()}`, token_type: 'bearer', expires_in: 5183944 };
+    }
     if (!client_id || !client_secret || !code) return reply.code(400).send({ error: { code: 100, message: 'Faltan parámetros' } });
     return { access_token: `SIM-TOKEN-${Date.now()}`, token_type: 'bearer' };
   });
+
+  /** Páginas que administra quien inició sesión: la página simulada con su Instagram. */
+  app.get<{ Params: { version: string } }>('/:version/me/accounts', async (req, reply) => {
+    if (badVersion(req.params.version) || !bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    return {
+      data: [{ id: pageId, name: 'Simulador IMM', access_token: `SIM-PAGE-${Date.now()}`, tasks: ['MESSAGING'], instagram_business_account: { id: instagramId, username: 'simulador.imm' } }],
+    };
+  });
+
+  /** Preguntas al abrir el chat (messenger_profile), por plataforma; como Meta, hasta 4. */
+  const iceBreakers = new Map<string, { question: string; payload: string }[]>();
+  app.get<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/me/messenger_profile', async (req, reply) => {
+    if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    const platform = req.query.platform === 'instagram' ? 'instagram' : 'messenger';
+    const items = iceBreakers.get(platform) ?? [];
+    if (!items.length) return { data: [] };
+    return platform === 'instagram'
+      ? { data: [{ call_to_actions: items, locale: 'default' }] }
+      : { data: [{ ice_breakers: [{ call_to_actions: items, locale: 'default' }] }] };
+  });
+  app.post<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/me/messenger_profile', async (req, reply) => {
+    if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    const parsed = z
+      .object({
+        ice_breakers: z
+          .array(z.object({ call_to_actions: z.array(z.object({ question: z.string().min(1), payload: z.string() })).min(1).max(4), locale: z.string() }))
+          .min(1),
+      })
+      .passthrough()
+      .safeParse(req.body);
+    if (!parsed.success || !parsed.data.ice_breakers.some((i) => i.locale === 'default')) {
+      return reply.code(400).send({ error: { code: 100, message: 'Hasta 4 preguntas y el idioma "default" es obligatorio' } });
+    }
+    const platform = req.query.platform === 'instagram' ? 'instagram' : 'messenger';
+    iceBreakers.set(platform, parsed.data.ice_breakers.find((i) => i.locale === 'default')!.call_to_actions);
+    return { result: 'success' };
+  });
+  app.delete<{ Params: { version: string }; Querystring: Record<string, string | undefined> }>('/:version/me/messenger_profile', async (req, reply) => {
+    if (!bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });
+    iceBreakers.delete(req.query.platform === 'instagram' ? 'instagram' : 'messenger');
+    return { result: 'success' };
+  });
+  /** Para el teléfono simulado: las preguntas al abrir el chat de cada plataforma. */
+  app.get<{ Querystring: { channel?: string } }>('/api/ice-breakers', async (req) => ({
+    items: (iceBreakers.get(req.query.channel === 'instagram' ? 'instagram' : 'messenger') ?? []).map((i) => i.question),
+  }));
 
   app.post<{ Params: { version: string; id: string } }>('/:version/:id/subscribed_apps', async (req, reply) => {
     if (badVersion(req.params.version) || !bearer(req.headers.authorization)) return reply.code(401).send({ error: { code: 190, message: 'Token inválido' } });

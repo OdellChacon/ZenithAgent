@@ -355,13 +355,21 @@ export async function processOutboundMessage(
     lastExternalId: claimed.external_message_id,
     onPart: async (index, externalMessageId) => {
       partsSentNow++;
-      await withTenant(deps.pool, job.tenantId, (client) =>
-        client.query('UPDATE outbound_messages SET parts_sent = $2, external_message_id = $3, updated_at = now() WHERE id = $1', [
+      await withTenant(deps.pool, job.tenantId, async (client) => {
+        await client.query('UPDATE outbound_messages SET parts_sent = $2, external_message_id = $3, updated_at = now() WHERE id = $1', [
           claimed.id,
           index + 1,
           externalMessageId,
-        ]),
-      );
+        ]);
+        // Cada parte (la foto y su texto aparte) queda en el mensaje: una cita o una reacción a
+        // cualquiera de ellas se enlaza a este mensaje.
+        if (claimed.message_id) {
+          await client.query(
+            `UPDATE messages SET alt_external_ids = array_append(alt_external_ids, $2) WHERE id = $1 AND NOT (alt_external_ids @> ARRAY[$2::text])`,
+            [claimed.message_id, externalMessageId],
+          );
+        }
+      });
     },
   };
   /** Ya llegó algo al cliente (en este intento o en uno anterior): el id guardado del archivo sirvió. */

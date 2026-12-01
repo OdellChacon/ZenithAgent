@@ -24,9 +24,23 @@ import {
   WHATSAPP_MAX_VIDEO_BYTES_IN,
   WHATSAPP_VIDEO_MIME_TYPES,
 } from '@zenith/channel-whatsapp';
-import { downloadCustomerMedia, META_MAX_IMAGE_BYTES } from '@zenith/channel-meta';
+import {
+  downloadCustomerMedia,
+  exchangeLongLivedUserToken,
+  getIceBreakers,
+  ICE_BREAKER_QUESTION_MAX,
+  ICE_BREAKERS_MAX,
+  listManagedPages,
+  META_LOGIN_SCOPES,
+  META_MAX_IMAGE_BYTES,
+  sendInstagramPrivateReply,
+  setIceBreakers,
+  subscribePage,
+} from '@zenith/channel-meta';
 import { agentFileSpec, sniffFile, AGENT_FILE_MAX_BYTES, CATALOG_MAX_BYTES, catalogSendLimit } from './files.js';
 import {
+  COMMENT_REPLY_DEFAULT,
+  COMMENT_REPLY_WINDOW_MS,
   decryptCredentials,
   disconnectReasonLabel,
   dummyHash,
@@ -44,7 +58,7 @@ import {
   type Channel,
   type PanelEvent,
 } from '@zenith/core';
-import { withTenant, type Pool, type PoolClient } from '@zenith/db';
+import { recordCommentReply, withTenant, type Pool, type PoolClient } from '@zenith/db';
 
 import {
   createLoginLimiter,
@@ -87,6 +101,10 @@ export interface WhatsAppSignupConfig {
   masterKeyId?: string;
   /** Solo con el simulador local: número que el panel conecta sin abrir el registro de Meta. */
   simulatedPhoneNumberId?: string;
+  /** Configuración de Facebook Login for Business para conectar páginas (opcional). */
+  pagesConfigId?: string;
+  /** Solo con el simulador local: página que el panel conecta sin abrir el inicio de sesión de Meta. */
+  simulatedPageId?: string;
   fetch?: typeof fetch;
 }
 
@@ -371,6 +389,12 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
         deletedAt: m.deleted_at,
         // 1 = mensaje de seguimiento del bot; 2 = plantilla de seguimiento.
         followup: Array.isArray(m.attachments) ? (m.attachments[0]?.followup ?? null) : null,
+        // Instagram: respuesta a una historia del negocio o mención en la historia del cliente.
+        story: Array.isArray(m.attachments)
+          ? ((m.attachments as { story?: { kind?: string; url?: string } }[]).find((a) => a?.story)?.story ?? null)
+          : null,
+        // Respuesta privada a un comentario de Instagram (con el comentario original).
+        commentReply: Array.isArray(m.attachments) && m.attachments[0]?.commentReply ? { commentText: (m.attachments[0].commentText as string) ?? '' } : null,
         // Opciones para tocar que el bot puso debajo del mensaje (botones o lista).
         options: Array.isArray(m.attachments) && Array.isArray(m.attachments[0]?.options) ? (m.attachments[0].options as string[]) : null,
         // Reacción del cliente a este mensaje (emoji), si la dejó.
@@ -1723,6 +1747,288 @@ export function buildApi(deps: ApiDeps): FastifyInstance {
 
     await deps.publish(u.tenantId, { type: 'channel.updated' });
     return { ok: true, channelId: accountId, name, coexistence: info.isOnBizApp, warnings };
+  });
+
+  // ---------------------------------------------------------------- Facebook (Messenger) e Instagram
+
+  const metaGraph = (s: { graphApiVersion: string; graphBaseUrl?: string; fetch?: typeof fetch }) => ({
+    graphApiVersion: s.graphApiVersion,
+    ...(s.graphBaseUrl ? { graphBaseUrl: s.graphBaseUrl } : {}),
+    ...(s.fetch ? { fetch: s.fetch } : {}),
+  });
+
+  // Datos para abrir el inicio de sesión de Meta y elegir la página. Sin configuración, no hay botón.
+  app.get('/api/v1/channels/meta/signup', async (req) => {
+    const s = deps.whatsappSignup;
+    const canConnect = user(req).role !== 'agent';
+    if (!s || !canConnect) return { enabled: false, canConnect };
+    return {
+      enabled: true,
+      canConnect,
+      appId: s.appId,
+      graphApiVersion: s.graphApiVersion,
+      configId: s.pagesConfigId ?? null,
+      scopes: META_LOGIN_SCOPES,
+      simulated: s.simulatedPageId ? { pageId: s.simulatedPageId } : null,
+    };
+  });
+
+  const metaTokenSchema = z.object({ userToken: z.string().trim().min(1).max(4096) });
+
+  /** Páginas que administra quien inició sesión (sin sus tokens), para elegir cuál conectar. */
+  app.post('/api/v1/channels/meta/pages', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede conectar cuentas');
+    const s = deps.whatsappSignup;
+    if (!s) return err(reply, 503, 'not_configured', 'La conexión con Meta no está configurada en el servidor');
+    const parsed = metaTokenSchema.safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', 'Falta el inicio de sesión de Meta');
+    try {
+      const longToken = await exchangeLongLivedUserToken(metaGraph(s), s, parsed.data.userToken);
+      const pages = await listManagedPages(metaGraph(s), longToken);
+      return { pages: pages.map((p) => ({ id: p.id, name: p.name, instagram: p.instagram })) };
+    } catch (e) {
+      req.log.warn({ message: (e as Error).message }, 'No se pudieron leer las páginas de Meta');
+      return err(reply, 502, 'meta_pages', 'Meta no devolvió las páginas: vuelve a iniciar sesión y acepta todos los permisos.');
+    }
+  });
+
+  const metaConnectSchema = metaTokenSchema.extend({ pageId: z.string().regex(/^\d{1,32}$/), instagram: z.boolean().default(true) });
+
+  /**
+   * Conecta la página elegida (Messenger) y, si se pide, su cuenta de Instagram. El token de la
+   * página sale de un token largo de usuario, así no vence (Meta); se guarda cifrado.
+   */
+  app.post('/api/v1/channels/meta/connect', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede conectar cuentas');
+    const s = deps.whatsappSignup;
+    if (!s) return err(reply, 503, 'not_configured', 'La conexión con Meta no está configurada en el servidor');
+    const parsed = metaConnectSchema.safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', 'Elige la página que quieres conectar');
+    const { userToken, pageId, instagram } = parsed.data;
+    const graph = metaGraph(s);
+    let page: Awaited<ReturnType<typeof listManagedPages>>[number] | undefined;
+    try {
+      const longToken = await exchangeLongLivedUserToken(graph, s, userToken);
+      page = (await listManagedPages(graph, longToken)).find((p) => p.id === pageId);
+      if (!page) return err(reply, 404, 'not_found', 'Esa página no está entre las que administras');
+      await subscribePage(graph, page.accessToken, pageId);
+    } catch (e) {
+      req.log.warn({ message: (e as Error).message }, 'Falló la conexión de la página');
+      return err(reply, 502, 'meta_connect', 'Meta no permitió conectar la página. Vuelve a intentarlo aceptando todos los permisos.');
+    }
+    const connected: { channel: 'messenger' | 'instagram'; id: string; name: string | null }[] = [];
+    try {
+      await tenant(req, async (c) => {
+        const save = async (channel: 'messenger' | 'instagram', externalId: string, name: string | null) => {
+          const row = await c.query<{ id: string }>(
+            `INSERT INTO channel_accounts (tenant_id, channel, external_account_id, display_name)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (channel, external_account_id) DO UPDATE
+               SET display_name = COALESCE(EXCLUDED.display_name, channel_accounts.display_name), connected_at = now()
+             RETURNING id`,
+            [u.tenantId, channel, externalId, name],
+          );
+          const id = row.rows[0]!.id;
+          const enc = encryptCredentials(JSON.stringify({ accessToken: page!.accessToken, pageId }), s.masterKey, id);
+          await c.query(
+            `UPDATE channel_accounts SET credentials_enc = $2, credentials_key_id = $3, disconnected_at = NULL, disconnect_reason = NULL,
+                    token_expires_at = NULL, credentials_invalid_at = NULL, credentials_error = NULL,
+                    credentials_checked_at = now(), credentials_alerted_at = NULL, credentials_alert_state = NULL
+              WHERE id = $1`,
+            [id, enc, s.masterKeyId ?? null],
+          );
+          connected.push({ channel, id, name });
+        };
+        await save('messenger', pageId, page!.name);
+        if (instagram && page!.instagram) await save('instagram', page!.instagram.id, page!.instagram.username ? `@${page!.instagram.username}` : page!.name);
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === '42501') return err(reply, 409, 'taken', 'Esa página o cuenta ya está conectada en otro negocio');
+      throw e;
+    }
+    await deps.publish(u.tenantId, { type: 'channel.updated' });
+    return {
+      ok: true,
+      connected,
+      warnings: instagram && !page.instagram ? ['Esta página no tiene una cuenta de Instagram profesional vinculada: solo se conectó Messenger.'] : [],
+    };
+  });
+
+  /** Token y página de una cuenta de Messenger o Instagram de este negocio. */
+  async function metaAccount(c: PoolClient, accountId: string) {
+    const g = deps.graph;
+    if (!g) return { error: 'El servidor no tiene configurado el acceso a Meta.' } as const;
+    const row = (
+      await c.query<{ id: string; channel: Channel; external_account_id: string; credentials_enc: Buffer | null }>(
+        `SELECT id, channel, external_account_id, credentials_enc FROM channel_accounts WHERE id = $1 AND status = 'active'`,
+        [accountId],
+      )
+    ).rows[0];
+    if (!row || (row.channel !== 'messenger' && row.channel !== 'instagram')) return { error: 'Cuenta no encontrada' } as const;
+    if (!row.credentials_enc) return { error: 'La cuenta no tiene credenciales: vuelve a conectarla.' } as const;
+    try {
+      const creds = JSON.parse(decryptCredentials(row.credentials_enc, g.masterKey, row.id)) as { accessToken?: string; pageId?: string };
+      const pageId = row.channel === 'messenger' ? row.external_account_id : creds.pageId;
+      if (!creds.accessToken || !pageId) return { error: 'La cuenta no tiene credenciales: vuelve a conectarla.' } as const;
+      return { channel: row.channel as 'messenger' | 'instagram', token: creds.accessToken, pageId, graph: metaGraph(g) };
+    } catch {
+      return { error: 'No se pudieron leer las credenciales: vuelve a conectarla.' } as const;
+    }
+  }
+
+  // Preguntas que el cliente ve al abrir el chat (ice breakers), leídas de Meta.
+  app.get<{ Params: { id: string } }>('/api/v1/channels/:id/ice-breakers', async (req, reply) => {
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Cuenta no encontrada');
+    const acc = await tenant(req, (c) => metaAccount(c, req.params.id));
+    if ('error' in acc) return err(reply, 409, 'unavailable', acc.error ?? 'No disponible');
+    try {
+      return { items: await getIceBreakers(acc.graph, acc.token, acc.channel), max: ICE_BREAKERS_MAX, questionMax: ICE_BREAKER_QUESTION_MAX };
+    } catch (e) {
+      return err(reply, 502, 'meta_error', `Meta no devolvió las preguntas: ${(e as Error).message}`);
+    }
+  });
+
+  const iceBreakersSchema = z.object({
+    items: z
+      .array(z.string().trim().min(1, 'Una pregunta está vacía').max(ICE_BREAKER_QUESTION_MAX, `Cada pregunta tiene como máximo ${ICE_BREAKER_QUESTION_MAX} caracteres`))
+      .max(ICE_BREAKERS_MAX, `Hasta ${ICE_BREAKERS_MAX} preguntas`),
+  });
+
+  app.put<{ Params: { id: string } }>('/api/v1/channels/:id/ice-breakers', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede cambiar esto');
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Cuenta no encontrada');
+    const parsed = iceBreakersSchema.safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    if (new Set(parsed.data.items.map((q) => q.toLowerCase())).size !== parsed.data.items.length) return err(reply, 400, 'invalid_input', 'Hay dos preguntas iguales');
+    const acc = await tenant(req, (c) => metaAccount(c, req.params.id));
+    if ('error' in acc) return err(reply, 409, 'unavailable', acc.error ?? 'No disponible');
+    try {
+      // Al tocarla, al bot le llega la pregunta como si el cliente la hubiera escrito.
+      await setIceBreakers(acc.graph, acc.token, acc.channel, parsed.data.items.map((q, i) => ({ question: q, payload: `pregunta:${i + 1}` })));
+    } catch (e) {
+      return err(reply, 502, 'meta_error', `Meta no guardó las preguntas: ${(e as Error).message}`);
+    }
+    req.log.info({ userId: u.userId, accountId: req.params.id, count: parsed.data.items.length }, 'preguntas al abrir el chat actualizadas');
+    return { ok: true };
+  });
+
+  // ---------------------------------------------------------------- comentarios de Instagram
+
+  app.get('/api/v1/comments', async (req) => {
+    const u = user(req);
+    return tenant(req, async (c) => {
+      const items = (
+        await c.query<{
+          id: string;
+          author_username: string | null;
+          text: string | null;
+          media_type: string | null;
+          commented_at: Date;
+          status: string;
+          reply_text: string | null;
+          replied_at: Date | null;
+          reply_error: string | null;
+          conversation_id: string | null;
+          replied_by_name: string | null;
+          account_name: string | null;
+        }>(
+          `SELECT sc.id, sc.author_username, sc.text, sc.media_type, sc.commented_at, sc.status, sc.reply_text, sc.replied_at, sc.reply_error,
+                  sc.conversation_id, us.name AS replied_by_name, ca.display_name AS account_name
+             FROM social_comments sc
+             JOIN channel_accounts ca ON ca.id = sc.channel_account_id
+             LEFT JOIN users us ON us.id = sc.replied_by
+            ORDER BY sc.commented_at DESC LIMIT 100`,
+        )
+      ).rows;
+      const settings = (await c.query<{ auto_reply: boolean; reply_text: string }>('SELECT auto_reply, reply_text FROM comment_settings WHERE tenant_id = $1', [u.tenantId]))
+        .rows[0];
+      const now = Date.now();
+      return {
+        canManage: u.role !== 'agent',
+        settings: { autoReply: settings?.auto_reply ?? false, replyText: settings?.reply_text ?? COMMENT_REPLY_DEFAULT },
+        items: items.map((r) => ({
+          id: r.id,
+          author: r.author_username,
+          text: r.text,
+          mediaType: r.media_type,
+          at: r.commented_at.toISOString(),
+          status: r.status,
+          // Meta deja contestar por privado una sola vez y dentro de 7 días.
+          canReply: r.status === 'new' || r.status === 'failed' ? now - r.commented_at.getTime() < COMMENT_REPLY_WINDOW_MS : false,
+          reply: r.reply_text ? { text: r.reply_text, at: r.replied_at?.toISOString() ?? null, by: r.replied_by_name ?? 'Bot' } : null,
+          error: r.reply_error,
+          conversationId: r.conversation_id,
+          account: r.account_name,
+        })),
+      };
+    });
+  });
+
+  app.put('/api/v1/comments/settings', async (req, reply) => {
+    const u = user(req);
+    if (u.role === 'agent') return err(reply, 403, 'forbidden', 'Solo el dueño o un administrador puede cambiar esto');
+    const parsed = z
+      .object({ autoReply: z.boolean(), replyText: z.string().trim().min(1, 'Escribe el mensaje').max(1000, 'El mensaje tiene como máximo 1000 caracteres') })
+      .strict()
+      .safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    await tenant(req, (c) =>
+      c.query(
+        `INSERT INTO comment_settings (tenant_id, auto_reply, reply_text, updated_by, updated_at) VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (tenant_id) DO UPDATE SET auto_reply = EXCLUDED.auto_reply, reply_text = EXCLUDED.reply_text, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+        [u.tenantId, parsed.data.autoReply, parsed.data.replyText, u.userId],
+      ),
+    );
+    return { ok: true };
+  });
+
+  /** Un asesor contesta un comentario por privado (una sola vez, dentro de 7 días). */
+  app.post<{ Params: { id: string } }>('/api/v1/comments/:id/reply', async (req, reply) => {
+    const u = user(req);
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Comentario no encontrado');
+    const parsed = z.object({ text: z.string().trim().min(1, 'Escribe el mensaje').max(1000, 'El mensaje tiene como máximo 1000 caracteres') }).safeParse(req.body);
+    if (!parsed.success) return err(reply, 400, 'invalid_input', parsed.error.issues[0]?.message ?? 'Datos inválidos');
+    const result = await tenant(req, async (c) => {
+      // Se toma el comentario para que dos asesores no le escriban a la vez.
+      const claimed = (
+        await c.query<{ id: string; channel_account_id: string; external_comment_id: string; commented_at: Date }>(
+          `UPDATE social_comments SET status = 'replied', reply_text = $2, replied_by = $3, replied_at = now(), reply_error = NULL
+            WHERE id = $1 AND status IN ('new', 'failed') AND commented_at > now() - interval '7 days'
+            RETURNING id, channel_account_id, external_comment_id, commented_at`,
+          [req.params.id, parsed.data.text, u.userId],
+        )
+      ).rows[0];
+      if (!claimed) return { error: 'gone' as const };
+      const acc = await metaAccount(c, claimed.channel_account_id);
+      if ('error' in acc) return { error: 'unavailable' as const, message: acc.error };
+      return { claimed, acc };
+    });
+    if ('error' in result) {
+      return result.error === 'gone'
+        ? err(reply, 409, 'already_replied', 'Ese comentario ya se contestó por privado o pasaron más de 7 días')
+        : err(reply, 409, 'unavailable', result.message ?? 'No disponible');
+    }
+    try {
+      const sent = await sendInstagramPrivateReply(result.acc.graph, result.acc.token, result.acc.pageId, result.claimed.external_comment_id, parsed.data.text);
+      await tenant(req, (c) => recordCommentReply(c, u.tenantId, result.claimed.id, result.claimed.channel_account_id, sent, parsed.data.text, u.userId));
+    } catch (e) {
+      await tenant(req, (c) =>
+        c.query(`UPDATE social_comments SET status = 'failed', reply_error = $2 WHERE id = $1`, [result.claimed.id, (e as Error).message.slice(0, 500)]),
+      );
+      return err(reply, 502, 'meta_error', `Instagram no aceptó el mensaje: ${(e as Error).message}`);
+    }
+    await deps.publish(u.tenantId, { type: 'channel.updated' });
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/v1/comments/:id/ignore', async (req, reply) => {
+    if (!UUID.safeParse(req.params.id).success) return err(reply, 404, 'not_found', 'Comentario no encontrado');
+    const { rowCount } = await tenant(req, (c) => c.query(`UPDATE social_comments SET status = 'ignored' WHERE id = $1 AND status IN ('new', 'failed')`, [req.params.id]));
+    if (!rowCount) return err(reply, 409, 'already_replied', 'Ese comentario ya no está pendiente');
+    return { ok: true };
   });
 
   // ---------------------------------------------------------------- etiquetas de contactos

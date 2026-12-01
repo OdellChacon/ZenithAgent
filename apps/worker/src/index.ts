@@ -28,6 +28,7 @@ import { checkChannelTokens, notifyCredentials } from './channel-health.js';
 import { createLogMailer, createSmtpMailer } from './mailer.js';
 import { aiEnvShape, buildLlm } from './llm-provider.js';
 import { purgeExpiredConversations } from './retention.js';
+import { autoReplyComment } from './comments.js';
 
 const env = z
   .object({
@@ -118,6 +119,28 @@ const inboundWorker = new Worker<InboundJobData>(
     }
     if (outcome.result === 'history' && outcome.imported > 0) {
       await publish(outcome.tenantId, { type: 'conversation.updated', conversationId: outcome.conversationId });
+    }
+    if (outcome.result === 'comment' && outcome.commentId) {
+      await publish(outcome.tenantId, { type: 'channel.updated' });
+      // El evento ya quedó guardado: si la respuesta automática falla, el comentario queda para un asesor.
+      try {
+        const r = await autoReplyComment(
+          {
+            pool,
+            masterKey,
+            graphApiVersion: env.META_GRAPH_API_VERSION,
+            ...(env.META_GRAPH_BASE_URL ? { graphBaseUrl: env.META_GRAPH_BASE_URL } : {}),
+          },
+          outcome.tenantId,
+          outcome.commentId,
+        );
+        if (r.result !== 'skipped') log.info({ tenantId: outcome.tenantId, commentId: outcome.commentId, ...r }, 'respuesta privada a un comentario');
+        if (r.result === 'replied' && r.conversationId) {
+          await publish(outcome.tenantId, { type: 'message.new', conversationId: r.conversationId, direction: 'out', author: 'bot' });
+        }
+      } catch (err) {
+        log.error({ err: (err as Error).message, tenantId: outcome.tenantId }, 'falló la respuesta automática a un comentario');
+      }
     }
     if (outcome.result === 'template') {
       for (const tenantId of outcome.tenantIds) {

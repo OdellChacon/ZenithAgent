@@ -235,6 +235,16 @@ describe('toModelMessages', () => {
     expect(describeQuote({ direction: 'out', author: 'bot', type: 'text', body: 'x'.repeat(500) }).length).toBeLessThan(380);
   });
 
+  it('le avisa al modelo cuando el cliente responde a una historia o menciona a la tienda', () => {
+    const out = toModelMessages([
+      { direction: 'in', author: 'customer', type: 'text', body: '¿Ese piso lo tienen en gris?', story: 'reply' },
+      { direction: 'in', author: 'customer', type: 'story_mention', body: null, story: 'mention' },
+    ]);
+    expect(out[0]!.content).toContain('[El cliente responde a una historia de la tienda en Instagram (no ves la historia).]');
+    expect(out[0]!.content).toContain('¿Ese piso lo tienen en gris?');
+    expect(out[0]!.content).toContain('mencionó a la tienda en una historia suya de Instagram');
+  });
+
   it('le dice al modelo a qué foto reaccionó el cliente, dentro de la marca de la foto', () => {
     const out = toModelMessages([
       { direction: 'in', author: 'customer', type: 'text', body: 'Busco porcelanato' },

@@ -60,6 +60,10 @@ detalle está en `zc logs worker` y en el panel (mensaje con "No se envió").
 | M4 | El asesor responde desde el panel con un catálogo | Llega el archivo y, aparte, el texto. |
 | M5 | ⏱ Pasadas 24 h (menos de 7 días), el asesor responde | Llega (etiqueta Human Agent). El bot, en cambio, ya no escribe. |
 | M6 | Alguien responde a mano desde la bandeja de Meta Business | El bot se calla en ese chat. |
+| M7 | Un administrador conecta la página y su Instagram desde el panel (Instagram → "Iniciar sesión con Facebook") | Aparecen la página y la cuenta como "Funcionando". En Instagram tiene que estar activado "Permitir acceso a los mensajes". |
+| M8 | El cliente responde a una historia de la tienda y, aparte, la menciona en su historia | Ambos llegan a la bandeja con la etiqueta de la historia y "Ver historia"; el bot contesta a la respuesta y agradece la mención. |
+| M9 | El cliente comenta una publicación o un reel | El comentario aparece en Instagram → Comentarios. Un asesor lo contesta por privado (una sola vez) y la conversación sigue en la bandeja si el cliente responde. Con la respuesta automática activada, la manda el bot. **Confirmar aquí la forma del aviso de comentarios**: es lo único que no se pudo comprobar con la documentación. |
+| M10 | Se cargan 2 o 3 preguntas al abrir el chat (Instagram → la cuenta) | Al abrir un chat nuevo desde el teléfono se ven como botones; al tocar una, el bot la responde. |
 
 ## 3. Cierre
 
